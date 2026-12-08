@@ -47,6 +47,10 @@ enum UsageDailyScenarios {
                 run: sourcesStaySeparate
             ),
             Scenario(
+                name: "DSH and DSH Next session copies share one request identity",
+                run: dshFamilyDeduplicates
+            ),
+            Scenario(
                 name: "inactive roots and out-of-window rows are excluded",
                 run: inactiveRootsAndWindow
             )
@@ -226,6 +230,35 @@ enum UsageDailyScenarios {
             let summaryOpenCode = summaries.filter { $0.source == .openCode }.reduce(0) { $0 + $1.requests }
             try checkEqual(summaryCodex, 2, "summary codex count")
             try checkEqual(summaryOpenCode, 5, "summary OpenCode count")
+        }
+    }
+
+    static func dshFamilyDeduplicates() throws {
+        let timestamp = date("2026-06-15T03:00:00Z")
+        let since = date("2026-06-01T00:00:00Z")
+        try withCache { cache, root in
+            let roots = [UsageSource.dsh, .dshNext, .codex].map { source in
+                RootDescriptor(key: "\(root)-\(source.rawValue)", source: source)
+            }
+            try cache.setActiveRoots(roots)
+            for descriptor in roots {
+                let source = descriptor.source
+                try cache.activateChild(rootKey: descriptor.key, source: source, childKey: source.rawValue)
+                var records = [record(source: source, id: "shared", timestamp: timestamp)]
+                if source == .dshNext {
+                    records.append(record(source: source, id: "next-only", timestamp: timestamp))
+                }
+                try commit(records, to: cache, root: descriptor.key, child: source.rawValue)
+            }
+            let summaries = try cache.summaries(since: since)
+            try checkEqual(summaries.reduce(0) { $0 + $1.requests }, 3, "one shared DSH, one Next-only, one Codex")
+            try checkEqual(summaries.reduce(0) { $0 + $1.inputTokens }, 30, "duplicate tokens excluded")
+            var combined = 0
+            for source in [UsageSource.dsh, .dshNext] {
+                combined += try cache.dailyRequestCounts(source: source, since: since, calendar: .current)
+                    .reduce(0) { $0 + $1.requests }
+            }
+            try checkEqual(combined, 2, "daily counts agree across DSH clients")
         }
     }
 

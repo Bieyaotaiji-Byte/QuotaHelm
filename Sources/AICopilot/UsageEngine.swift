@@ -176,7 +176,7 @@ final class UsageEngine: ObservableObject {
     var isScanning: Bool { phase == .scanning }
 
     var hasEnabledSources: Bool {
-        UsageSource.allCases.contains { settings.usageSetting(for: $0).enabled }
+        UsageSource.dashboardSources.contains { settings.usageSetting(for: $0).enabled }
     }
 
     var visibleSummaries: [UsageSummary] {
@@ -222,7 +222,7 @@ final class UsageEngine: ObservableObject {
         var notes: [UsageSource: String] = [:]
         var signatureParts: [String] = []
 
-        for source in UsageSource.allCases {
+        for source in UsageSource.dashboardSources {
             let setting = settings.usageSetting(for: source)
             guard setting.enabled else { continue }
             let path = setting.path.trimmedWhitespace
@@ -236,6 +236,8 @@ final class UsageEngine: ObservableObject {
                 notes[source] = "需要绝对路径"
             } else if !usable {
                 notes[source] = "路径不存在"
+            } else if source == .dshNext, paths[.dsh] == canonical {
+                notes[source] = "与 DSH 共用会话目录，已计入 DSH"
             } else {
                 configured.append(source)
                 paths[source] = canonical

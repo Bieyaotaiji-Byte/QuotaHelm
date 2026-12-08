@@ -12,9 +12,9 @@ import UsageCore
 ///   rollout owned by the current user.
 /// - OpenCode: an `opencode*.db` file must expose the `message` or
 ///   `session_message` schema the importer handles.
-/// - CC Switch: the exact `cc-switch.db` must expose `proxy_request_logs`.
-/// - Antigravity: a `conversations/` directory owned by the current user must
-///   contain a conversation database with the `gen_metadata(idx, data)` table.
+/// - Antigravity: a standard app root must contain an owned transcript or a
+///   conversation database with the `gen_metadata(idx, data)` table.
+/// - DSH: the standard session directory must contain an owned event log.
 ///
 /// The environment and home directory are injectable so tests can point every
 /// lookup at a synthetic fixture. Nothing here is called at launch; discovery
@@ -46,13 +46,42 @@ struct UsageSourceDiscovery: Sendable {
         if let path = openCodeDatabasePath() {
             candidates.append(Candidate(source: .openCode, path: path))
         }
-        if let path = ccSwitchDatabasePath() {
-            candidates.append(Candidate(source: .ccSwitch, path: path))
-        }
         if let path = antigravityConversationsPath() {
             candidates.append(Candidate(source: .antigravity, path: path))
         }
+        let dshPath = dshSessionsPath(roots: [absoluteEnvironmentPath("DSH_HOME"), home.appendingPathComponent(".dsh")])
+        if let path = dshPath {
+            candidates.append(Candidate(source: .dsh, path: path))
+        }
+        if let path = dshSessionsPath(roots: [absoluteEnvironmentPath("DSH_DESKTOP_NEXT_HOME")]), path != dshPath {
+            candidates.append(Candidate(source: .dshNext, path: path))
+        }
         return candidates
+    }
+
+    private func dshSessionsPath(roots: [URL?]) -> String? {
+        var seen = Set<String>()
+        for root in roots.compactMap({ $0 }) {
+            guard let directory = ownedDirectory(root.appendingPathComponent("sessions")),
+                  seen.insert(directory.path).inserted,
+                  let enumerator = FileManager.default.enumerator(
+                    at: directory,
+                    includingPropertiesForKeys: [.isSymbolicLinkKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants]
+                  ) else { continue }
+            for case let file as URL in enumerator {
+                if (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                let name = file.lastPathComponent.lowercased()
+                if name.range(of: #"^session(?:\.v[0-9]+)?\.jsonl(?:\.zstd?)?$"#, options: .regularExpression) != nil,
+                   ownedRegularFile(file, within: directory) != nil {
+                    return directory.path
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - Codex
@@ -204,54 +233,42 @@ struct UsageSourceDiscovery: Sendable {
             || (sessionMessage?.isSuperset(of: v2) ?? false)
     }
 
-    // MARK: - CC Switch
-
-    /// The documented default data directory is `~/.cc-switch/`; its SSOT is
-    /// exactly `cc-switch.db`. The directory is never used as a source because
-    /// it may also contain backups.
-    private func ccSwitchDatabasePath() -> String? {
-        let database = home
-            .appendingPathComponent(".cc-switch", isDirectory: true)
-            .appendingPathComponent("cc-switch.db", isDirectory: false)
-        guard let file = ownedRegularFile(database, within: nil),
-              let columns = SQLiteSchema.tableColumns(at: file, named: "proxy_request_logs") else {
-            return nil
-        }
-        let required: Set<String> = [
-            "request_id", "provider_id", "app_type", "model",
-            "input_tokens", "output_tokens", "created_at"
-        ]
-        guard columns.isSuperset(of: required) else { return nil }
-        // The importer rejects cache counters without an accompanying semantics
-        // column; do not enable a database that would only fail at scan time.
-        if columns.contains("cache_read_tokens") || columns.contains("cache_creation_tokens") {
-            guard columns.contains("input_token_semantics") else { return nil }
-        }
-        return file.path
-    }
-
     // MARK: - Antigravity
 
     /// Antigravity CLI/IDE stores one SQLite conversation database per chat
-    /// below `conversations/`. The path itself is exposed as the source so the
-    /// importer can read all conversations and keep its incremental cursors.
+    /// below `conversations/` and may also write transcripts under `brain/`.
     private func antigravityConversationsPath() -> String? {
         let roots = [
-            home.appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true),
-            home.appendingPathComponent(".gemini/antigravity-ide/conversations", isDirectory: true),
-            home.appendingPathComponent(".gemini/antigravity-cli/conversations", isDirectory: true)
+            home.appendingPathComponent(".gemini/antigravity", isDirectory: true),
+            home.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true),
+            home.appendingPathComponent(".gemini/antigravity-ide", isDirectory: true)
         ]
 
         var seen = Set<String>()
         for root in roots {
-            guard let directory = ownedDirectory(root),
-                  seen.insert(directory.path).inserted,
-                  containsAntigravityDatabase(in: directory) else {
-                continue
+            guard let directory = ownedDirectory(root), seen.insert(directory.path).inserted else { continue }
+            if containsAntigravityTranscript(in: directory.appendingPathComponent("brain")) {
+                return directory.path
             }
-            return directory.path
+            if let conversations = ownedDirectory(directory.appendingPathComponent("conversations")),
+               containsAntigravityDatabase(in: conversations) {
+                return directory.path
+            }
         }
         return nil
+    }
+
+    private func containsAntigravityTranscript(in brain: URL) -> Bool {
+        guard let directory = ownedDirectory(brain),
+              let sessions = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+              ) else { return false }
+        return sessions.contains { session in
+            let logs = session.appendingPathComponent(".system_generated/logs", isDirectory: true)
+            return ["transcript_full.jsonl", "transcript.jsonl"].contains { name in
+                ownedRegularFile(logs.appendingPathComponent(name), within: directory) != nil
+            }
+        }
     }
 
     private func containsAntigravityDatabase(in directory: URL) -> Bool {

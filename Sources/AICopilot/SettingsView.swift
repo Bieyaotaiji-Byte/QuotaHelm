@@ -447,17 +447,24 @@ struct SettingsView: View {
     private var usageSection: some View {
         SettingsSection(
             title: "用量来源",
-            subtitle: "只有开启并填写已存在的路径后才会扫描；按来源切换显示，不跨来源加总。"
+            subtitle: "总览汇总启用的本机会话来源。共享同一目录的 DSH 和 DSH Next 只导入一次。"
         ) {
             VStack(spacing: 12) {
-                ForEach(Array(UsageSource.allCases.enumerated()), id: \.element.rawValue) { index, source in
+                ForEach(Array(usageSources.enumerated()), id: \.element.rawValue) { index, source in
                     UsageSourceEditor(source: source, note: usage.availabilityNotes[source])
-                    if index < UsageSource.allCases.count - 1 {
+                    if index < usageSources.count - 1 {
                         Divider().opacity(0.5)
                     }
                 }
             }
         }
+    }
+
+    private var usageSources: [UsageSource] {
+        // The engine's dashboard set already drops CC Switch. Keeping the same
+        // set here means a newer source stays configurable even though it is
+        // not part of the overview aggregate.
+        UsageSource.configurableUsageSources
     }
 
     private var refreshSection: some View {
@@ -513,7 +520,7 @@ struct SettingsView: View {
                 bullet("Codex 由官方 CLI 在各自的 CODEX_HOME 中维护登录；CLI 可能正常续期它持有的凭据，本应用不接触凭据文件。")
                 bullet("OpenCode Go 的 Key 只在请求时读取；V2 多账号数据库按「规范路径 + 记录 ID」区分，记录变更时失败关闭，不跟随 active Key。多账号之间缓存与在途请求完全隔离。")
                 bullet("Antigravity 只绑定当前官方 CLI 的共享登录；其他账号是你确认来源的离线 JSON/快照，不联网、不改 statusLine、不模拟第二个登录。")
-                bullet("用量只读取你启用的本地路径；不做跨来源加总，无可靠时长的记录不计算速度。")
+                bullet("用量总览按本机会话记录去重；账单和工作区报表可单独查看。无可靠时长的记录不计算速度。")
             }
         }
     }

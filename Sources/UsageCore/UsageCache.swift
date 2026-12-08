@@ -424,7 +424,7 @@ final class UsageCache {
     }
 
     /// Request counts per local calendar day for one source. It uses the same
-    /// active-root join and `(source, stable_id)` winner selection as
+    /// active-root join and request identity selection as
     /// `summaries(since:)`, so a record imported under several roots is counted
     /// once here too. Bucketing goes through the caller's calendar, which is
     /// what makes DST days and local midnight correct.
@@ -444,7 +444,7 @@ final class UsageCache {
             .sorted { $0.day < $1.day }
     }
 
-    /// One row per `(source, stable_id)`, keeping the same winner as before.
+    /// One row per request identity, shared across DSH's two client names.
     /// Shared by summaries and the daily heatmap so both views agree on which
     /// imported record is real.
     private func deduplicatedRecords(since: Date) throws -> [RecordSnapshot] {
@@ -490,9 +490,12 @@ final class UsageCache {
                   snapshot.updatedAt.isFinite else {
                 throw UsageCoreError.invalidStoredValue("negative or non-finite cached usage")
             }
-            let key = "\(snapshot.source)|\(snapshot.stableID)"
+            let identitySource = snapshot.source == UsageSource.dshNext.rawValue
+                ? UsageSource.dsh.rawValue : snapshot.source
+            let key = "\(identitySource)|\(snapshot.stableID)"
             if let current = winners[key] {
-                if snapshot.rank > current.rank {
+                if snapshot.rank > current.rank
+                    || (snapshot.rank == current.rank && snapshot.source < current.source) {
                     winners[key] = snapshot
                 }
             } else {

@@ -502,7 +502,7 @@ private final class SwitchingDailyStore: UsageScanningStore, @unchecked Sendable
             ]
         case .openCode:
             return [UsageDailyRequestCount(source: .openCode, day: today, requests: 9)]
-        case .ccSwitch, .antigravity:
+        case .ccSwitch, .antigravity, .dsh, .dshNext:
             return []
         }
     }

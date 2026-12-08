@@ -166,9 +166,10 @@ agy usage --json
 | 来源 | 期望输入 |
 | --- | --- |
 | Codex | 会话目录，常见为 `~/.codex/sessions` |
-| OpenCode | 含 `opencode*.db` 的目录，或单个 `.db` |
-| CC Switch | 含 `cc-switch` 数据库的目录，或单个 `.db` |
-| Antigravity | 会话数据库，或 JSON/JSONL 导出目录 |
+| OpenCode | 含 `opencode*.db` 的目录，或单个本机会话数据库 |
+| Antigravity | 常见为 `~/.gemini/antigravity`，也可选对应的 CLI 数据目录或受支持的本机会话文件 |
+| DSH | 常见为 `~/.dsh/sessions`，支持 `.jsonl` 和 `.jsonl.zst` |
+| DSH Next | 独立的 DSH Next 会话目录。共用 DSH 目录时只需配置一次 |
 
 面板行为：
 
@@ -176,7 +177,9 @@ agy usage --json
 - 近 30 天热力图按本地日期显示当前来源的每日请求数，切换来源时随之切换。
 - 扫描与汇总绑定当时已启用来源及其规范化路径。启用项、来源或路径一变，旧合计、错误、已扫描标记和 5 分钟 TTL 会立即清空；下次进入「用量」立即重扫。旧扫描或旧时间范围查询即使晚到也不会写回。
 - 替换扫描只会在旧扫描真正结束后启动，避免两个刷新同时改写 core 的 active roots。
-- **一次只显示一个来源**，用来源 chip 切换。这样避免把同一批调用在不同导出里重复加总。
+- 「总览」显示本机请求与 token 汇总。从来源菜单查看单个来源的热力图和模型明细。数字按 `K`、`M`、`B`、`T`、`P`、`E` 缩写，悬停可查看精确值。
+- DSH 和 DSH Next 按会话请求标识去重。DeepSeek 用量可跨来源展开查看，数值已包含在总览中。旧版 CC Switch 代理统计已从用量页移除。
+- 本机 OpenCode 会话外，可在「OpenCode 工作区用量」按有权限的 Key 调取 7／30／90 天官方报表，日期采用 UTC。工作区报表无法按请求与本机日志核对，因此独立显示。
 - 时间范围：今日 / 最近 7 天 / 最近 30 天。
 - 每个供应商 × 模型显示：请求（回合）数、input、output、cache、reasoning tokens。
 - 速度只在记录带可靠墙钟时长时计算，显示 `tok/s`、样本数和口径；无可靠时长显示「不计算」，不用 TTFT 冒充速度。
@@ -186,6 +189,7 @@ agy usage --json
   - **部分数据**：`UsageStore.refresh` 抛 `partialRefresh`，仍展示已成功导入的数据，并列出一部分失败位置；
   - **无数据**：来源读取成功，但所选时间范围没有记录。
 - 用量索引放在 `~/Library/Application Support/AI Copilot/UsageCache/usage-core.sqlite3`（目录名同样沿用旧版，以保留已有数据），只含导入统计，不含原始日志副本。
+- 读取 DSH 压缩会话需本机具备 `libzstd`，例如通过 `brew install zstd` 安装。未压缩会话直接可读。
 
 ## 隐私与边界
 

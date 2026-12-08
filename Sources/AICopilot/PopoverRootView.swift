@@ -57,7 +57,7 @@ struct PopoverRootView: View {
         case .usage:
             if usage.isScanning { return "正在扫描本地用量…" }
             if let lastScanAt = usage.lastScanAt {
-                return "\(Display.freshness(lastScanAt))扫描 · \(usage.activeSource.title)"
+                return "本机用量 · \(Display.freshness(lastScanAt))同步"
             }
             if usage.configuredSources.isEmpty { return "尚未启用用量来源" }
             return "只读已启用的本地路径"
@@ -137,7 +137,7 @@ struct PopoverRootView: View {
             guard configured > 0 else { return "只读本机 · 尚未配置额度来源" }
             return "\(configured) 个来源 · 额度按设置间隔刷新"
         case .usage:
-            return "只读本机 · 按来源显示，不跨来源加总"
+            return "本机用量 · 按记录去重"
         }
     }
 

@@ -5,6 +5,12 @@ public enum UsageSource: String, Codable, CaseIterable, Sendable {
     case openCode
     case ccSwitch
     case antigravity
+    case dsh
+    case dshNext
+
+    /// Sources supported by the current usage panel. The legacy CC Switch
+    /// case remains decodable for existing databases and compatibility tools.
+    public static let dashboardSources: [UsageSource] = [.codex, .openCode, .antigravity, .dsh, .dshNext]
 }
 
 public struct UsageLocation: Sendable, Hashable {
@@ -227,6 +233,13 @@ public actor UsageStore {
                 try await importer.refresh(database: location.url)
             } else {
                 try await importer.refresh(export: location.url)
+            }
+        case .dsh, .dshNext:
+            let importer = DSHUsageImporter(cache: cache, rootKey: rootKey, source: location.source)
+            if isDirectory.boolValue {
+                try await importer.refresh(directory: location.url)
+            } else {
+                try await importer.refresh(file: location.url)
             }
         }
     }

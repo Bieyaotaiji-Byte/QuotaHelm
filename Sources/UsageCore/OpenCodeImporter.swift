@@ -127,8 +127,12 @@ final class OpenCodeImporter {
         }
         let locationKey = StableKey.location(database, suffix: "v1")
         let previous = try cache.checkpoint(for: locationKey) ?? .empty
-        var watermark = previous.identity == identity.storageKey ? previous.cursor.toInt64() ?? 0 : 0
-        let oldWatermark = watermark
+        // Keep the full (time_updated, id) keyset position. A plain high-water
+        // mark would silently skip a later row that shares the same
+        // millisecond with the previous last row.
+        var cursor = previous.identity == identity.storageKey
+            ? OpenCodeScanCursor.decode(previous.cursor)
+            : OpenCodeScanCursor()
         let pendingState = OpenCodePendingState.decode(previous.state)
         var pendingIDs = Set(pendingState.pendingIDs)
         var records: [NormalizedUsage] = []
@@ -158,8 +162,6 @@ final class OpenCodeImporter {
 
         func consume(_ statement: SQLiteStatement) throws -> RowOutcome {
             let messageID = statement.string(at: 0) ?? ""
-            let rowUpdated = statement.int64(at: 3)
-            watermark = max(watermark, rowUpdated)
             let completed = statement.optionalInt64(at: 15)
             guard !messageID.isEmpty else {
                 malformed += 1
@@ -201,13 +203,12 @@ final class OpenCodeImporter {
             consume: consume
         )
 
-        var cursorTime = watermark
-        var cursorID = ""
         while true {
             let statement = try connection.prepare(
                 """
                 \(projection)
                 WHERE (time_updated > ?1 OR (time_updated = ?1 AND id > ?2))
+                  AND id <> ''
                   AND json_valid(data)
                   AND json_type(data, '$.tokens') = 'object'
                   AND json_extract(data, '$.role') = 'assistant'
@@ -215,13 +216,15 @@ final class OpenCodeImporter {
                 LIMIT \(pageSize)
                 """
             )
-            try statement.bind(cursorTime, at: 1)
-            try statement.bind(cursorID, at: 2)
+            try statement.bind(cursor.time, at: 1)
+            try statement.bind(cursor.id, at: 2)
             var rows = 0
             while try statement.step() {
                 rows += 1
-                cursorTime = statement.int64(at: 3)
-                cursorID = statement.string(at: 0) ?? ""
+                cursor.time = statement.int64(at: 3)
+                if let rowID = statement.string(at: 0), !rowID.isEmpty {
+                    cursor.id = rowID
+                }
                 switch try consume(statement) {
                 case let .incomplete(id): pendingIDs.insert(id)
                 case let .complete(id): pendingIDs.remove(id)
@@ -232,13 +235,12 @@ final class OpenCodeImporter {
             await Task.yield()
         }
 
-        watermark = max(oldWatermark, watermark)
         let bounded = OpenCodePendingState.bounded(pendingIDs)
         let checkpoint = Checkpoint(
             identity: identity.storageKey,
             offset: 0,
             anchorHash: "",
-            cursor: String(watermark),
+            cursor: cursor.encoded,
             state: try bounded.state.encoded(),
             diagnostic: combinedDiagnostic(malformed: malformed, pendingState: bounded)
         )
@@ -271,8 +273,12 @@ final class OpenCodeImporter {
         }
         let locationKey = StableKey.location(database, suffix: "v2")
         let previous = try cache.checkpoint(for: locationKey) ?? .empty
-        var watermark = previous.identity == identity.storageKey ? previous.cursor.toInt64() ?? 0 : 0
-        let oldWatermark = watermark
+        // Keep the full (time_updated, id) keyset position. A plain high-water
+        // mark would silently skip a later row that shares the same
+        // millisecond with the previous last row.
+        var cursor = previous.identity == identity.storageKey
+            ? OpenCodeScanCursor.decode(previous.cursor)
+            : OpenCodeScanCursor()
         let pendingState = OpenCodePendingState.decode(previous.state)
         var pendingIDs = Set(pendingState.pendingIDs)
         var records: [NormalizedUsage] = []
@@ -302,8 +308,6 @@ final class OpenCodeImporter {
 
         func consume(_ statement: SQLiteStatement) throws -> RowOutcome {
             let messageID = statement.string(at: 0) ?? ""
-            let rowUpdated = statement.int64(at: 4)
-            watermark = max(watermark, rowUpdated)
             let messageType = statement.string(at: 2) ?? ""
             let completed = statement.optionalInt64(at: 14)
             let status = statement.string(at: 15)
@@ -349,13 +353,15 @@ final class OpenCodeImporter {
             consume: consume
         )
 
-        var cursorTime = watermark
-        var cursorID = ""
         while true {
             let statement = try connection.prepare(
                 """
                 \(projection)
                 WHERE (time_updated > ?1 OR (time_updated = ?1 AND id > ?2))
+                  AND id <> ''
+                  -- V2 compaction is a separate terminal model request with
+                  -- real tokens/cost. `opencode stats` omits it, but the
+                  -- official usage export counts every model request.
                   AND type IN ('assistant', 'compaction')
                   AND json_valid(data)
                   AND json_type(data, '$.tokens') = 'object'
@@ -363,13 +369,15 @@ final class OpenCodeImporter {
                 LIMIT \(pageSize)
                 """
             )
-            try statement.bind(cursorTime, at: 1)
-            try statement.bind(cursorID, at: 2)
+            try statement.bind(cursor.time, at: 1)
+            try statement.bind(cursor.id, at: 2)
             var rows = 0
             while try statement.step() {
                 rows += 1
-                cursorTime = statement.int64(at: 4)
-                cursorID = statement.string(at: 0) ?? ""
+                cursor.time = statement.int64(at: 4)
+                if let rowID = statement.string(at: 0), !rowID.isEmpty {
+                    cursor.id = rowID
+                }
                 switch try consume(statement) {
                 case let .incomplete(id): pendingIDs.insert(id)
                 case let .complete(id): pendingIDs.remove(id)
@@ -380,13 +388,12 @@ final class OpenCodeImporter {
             await Task.yield()
         }
 
-        watermark = max(oldWatermark, watermark)
         let bounded = OpenCodePendingState.bounded(pendingIDs)
         let checkpoint = Checkpoint(
             identity: identity.storageKey,
             offset: 0,
             anchorHash: "",
-            cursor: String(watermark),
+            cursor: cursor.encoded,
             state: try bounded.state.encoded(),
             diagnostic: combinedDiagnostic(malformed: malformed, pendingState: bounded)
         )
@@ -525,6 +532,41 @@ final class OpenCodeImporter {
     }
 }
 
+// Keyset position for the incremental scan. The legacy format was a bare
+// `time_updated` integer; keeping it readable lets an upgrade resume without a
+// full database re-read. The id half is what prevents a same-millisecond row
+// inserted after the previous refresh from being skipped forever.
+private struct OpenCodeScanCursor {
+    var time: Int64 = 0
+    var id: String = ""
+
+    static func decode(_ text: String) -> OpenCodeScanCursor {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return OpenCodeScanCursor() }
+        if let separator = trimmed.firstIndex(of: "|") {
+            let timePart = trimmed[..<separator]
+            let idPart = trimmed[trimmed.index(after: separator)...]
+            guard let time = Int64(timePart), time >= 0,
+                  idPart.utf8.count <= 256,
+                  idPart.utf8.allSatisfy({
+                      ($0 >= 0x30 && $0 <= 0x39)
+                          || ($0 >= 0x41 && $0 <= 0x5A)
+                          || ($0 >= 0x61 && $0 <= 0x7A)
+                          || $0 == 0x5F
+                  }) else {
+                return OpenCodeScanCursor()
+            }
+            return OpenCodeScanCursor(time: time, id: String(idPart))
+        }
+        guard let time = Int64(trimmed), time >= 0 else {
+            return OpenCodeScanCursor()
+        }
+        return OpenCodeScanCursor(time: time, id: "")
+    }
+
+    var encoded: String { "\(time)|\(id)" }
+}
+
 private struct OpenCodePendingState: Codable {
     var pendingIDs: [String] = []
 
@@ -553,11 +595,5 @@ private struct OpenCodePendingState: Codable {
     struct Bounded {
         let state: OpenCodePendingState
         let truncated: Int?
-    }
-}
-
-private extension String {
-    func toInt64() -> Int64? {
-        Int64(trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
