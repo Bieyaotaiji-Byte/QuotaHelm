@@ -90,7 +90,7 @@ struct UsagePanelView: View {
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            UsagePanelBody(usage: usage, model: model)
+            UsagePanelBody(usage: usage, model: model, isVisible: visibility.isVisible)
         }
         // The popover view exists even while closed, so a real visible pass is
         // required before asking AppModel to synchronize. Changing tabs or
@@ -109,6 +109,9 @@ struct UsagePanelView: View {
 struct UsagePanelBody: View {
     @ObservedObject var usage: UsageEngine
     @ObservedObject var model: AppModel
+    /// The popover view exists while closed; the heatmap only animates a real
+    /// data replacement when it is actually on screen.
+    let isVisible: Bool
 
     @State private var isAutoConfiguring = false
     @State private var autoConfigMessage: String?
@@ -118,17 +121,20 @@ struct UsagePanelBody: View {
     @State private var showsDeepSeekOnly = false
     @State private var showsDeepSeekOverview = false
     @State private var showsOpenCodeReport = false
+    @State private var heatmapMetric: UsageHeatmapMetric = .requests
 
     /// `startsWithOverview` and `startsWithModelDetail` exist for offscreen QA
     /// snapshots. Production uses the defaults: overview first, models closed.
     init(
         usage: UsageEngine,
         model: AppModel,
+        isVisible: Bool = true,
         startsWithOverview: Bool = true,
         startsWithModelDetail: Bool = false
     ) {
         _usage = ObservedObject(wrappedValue: usage)
         _model = ObservedObject(wrappedValue: model)
+        self.isVisible = isVisible
         _showsOverview = State(initialValue: startsWithOverview)
         _showsModelDetail = State(initialValue: startsWithModelDetail)
     }
@@ -184,13 +190,34 @@ struct UsagePanelBody: View {
         .padding(.horizontal, 11)
         .padding(.top, 9)
         .padding(.bottom, 10)
+        .onAppear {
+            syncHeatmapScope()
+        }
+        .onChange(of: isShowingOverview) { _ in
+            syncHeatmapScope()
+        }
+        .onChange(of: usage.activeSource) { _ in
+            syncHeatmapScope()
+        }
         .onChange(of: usage.configuredSources) { sources in
             let selectable = sources.filter { $0 != .ccSwitch }
             if !selectable.contains(usage.activeSource) {
                 showsOverview = true
                 showsModelDetail = false
             }
+            syncHeatmapScope()
         }
+    }
+
+    /// Keeps the engine's heatmap scope aligned with what is actually on
+    /// screen. The engine stays the single owner of the async daily queries,
+    /// so a fast overview/source switch cannot leave the other scope's rows
+    /// painted under the new heading.
+    private func syncHeatmapScope() {
+        let scope: UsageHeatmapScope = isShowingOverview
+            ? .overview
+            : .source(usage.activeSource)
+        usage.setHeatmapScope(scope)
     }
 
     // MARK: Scope
@@ -223,11 +250,15 @@ struct UsagePanelBody: View {
     }
 
     private func selectOverview() {
+        // Retarget the engine before the page state changes so a frame can
+        // never paint source rows under the overview heading (or the reverse).
+        usage.setHeatmapScope(.overview)
         showsOverview = true
         showsModelDetail = false
     }
 
     private func selectSource(_ source: UsageSource) {
+        usage.setHeatmapScope(.source(source))
         showsOverview = false
         showsModelDetail = false
         usage.selectSource(source)
@@ -237,6 +268,7 @@ struct UsagePanelBody: View {
     private var overviewContent: some View {
         if overview.hasRows {
             overviewTotalsCard
+            heatmapSection
             if !deepSeekSummaries.isEmpty {
                 deepSeekOverviewCard
             }
@@ -252,6 +284,7 @@ struct UsagePanelBody: View {
                 .padding(11)
             }
         } else if usage.hasScanned, usage.queryError == nil, usage.scanError == nil {
+            heatmapSection
             noDataHint
         }
     }
@@ -660,23 +693,45 @@ struct UsagePanelBody: View {
     private var heatmapSection: some View {
         if let state = heatmapState {
             UsageHeatmapCard(
-                source: usage.activeSource,
+                scope: heatmapScope,
+                sourceCount: overviewSources.count,
                 state: state,
+                metric: $heatmapMetric,
+                selectedDay: usage.selectedHeatmapDay,
+                detail: dayDetailState,
+                dataRevision: usage.heatmapRevision,
+                isVisible: isVisible,
+                isUpdating: usage.dailyPhase == .loading && !usage.dailyTotals.isEmpty,
+                calendar: usage.heatmapCalendar,
+                onSelectDay: { usage.selectHeatmapDay($0) },
                 onRetry: { usage.reloadDailyDetail() },
-                calendar: Calendar.current,
-                isUpdating: usage.dailyPhase == .loading && !usage.dailyCounts.isEmpty
+                onRetryDetail: { usage.retryDayDetail() }
             )
         }
     }
 
+    /// The heatmap's scope follows the visible page, not the source picker.
+    /// The engine uses the same value for both its 30-day totals and the
+    /// selected day's source/model query.
+    private var heatmapScope: UsageHeatmapScope {
+        isShowingOverview ? .overview : .source(usage.activeSource)
+    }
+
     private var heatmapState: UsageHeatmapCardState? {
+        // The engine owns the async query; only draw rows that are tagged with
+        // the exact scope this page is showing. A mismatch means the switch is
+        // still in flight, so show the compact loading row instead of the
+        // previous scope's grid.
+        guard usage.dailyScope == heatmapScope else {
+            return usage.dailyPhase == .idle ? nil : .loading
+        }
         switch usage.dailyPhase {
         case .idle:
             return nil
         case .loading:
-            // Keep the previous grid on screen while a same-source reload
+            // Keep the previous grid on screen while a same-scope reload
             // runs; only an empty first load shows the compact loading row.
-            return usage.dailyCounts.isEmpty ? .loading : .ready(heatmapGrid)
+            return usage.dailyTotals.isEmpty ? .loading : .ready(heatmapGrid)
         case .ready:
             return .ready(heatmapGrid)
         case .unavailable:
@@ -686,11 +741,26 @@ struct UsagePanelBody: View {
         }
     }
 
+    private var dayDetailState: UsageDayDetailState {
+        switch usage.dayDetailPhase {
+        case .idle:
+            return .idle
+        case .loading:
+            return .loading
+        case .ready:
+            return .ready(usage.dayDetail)
+        case .unavailable:
+            return .unavailable
+        case .failed:
+            return .failed
+        }
+    }
+
     private var heatmapGrid: UsageHeatmapGrid {
         UsageHeatmapGrid.make(
-            counts: usage.dailyCounts,
+            totals: usage.dailyTotals,
             now: Date(),
-            calendar: Calendar.current
+            calendar: usage.heatmapCalendar
         )
     }
 

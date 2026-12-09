@@ -51,6 +51,10 @@ enum UsageDailyScenarios {
                 run: dshFamilyDeduplicates
             ),
             Scenario(
+                name: "model drill-down uses the same winner as the heatmap across day boundaries",
+                run: dayDrillMatchesHeatmapWinner
+            ),
+            Scenario(
                 name: "inactive roots and out-of-window rows are excluded",
                 run: inactiveRootsAndWindow
             )
@@ -259,6 +263,30 @@ enum UsageDailyScenarios {
                     .reduce(0) { $0 + $1.requests }
             }
             try checkEqual(combined, 2, "daily counts agree across DSH clients")
+        }
+    }
+
+    static func dayDrillMatchesHeatmapWinner() throws {
+        let firstDay = date("2026-06-15T00:00:00Z")
+        let secondDay = date("2026-06-16T00:00:00Z")
+        let end = date("2026-06-17T00:00:00Z")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        try withCache { cache, root in
+            try cache.setActiveRoots([RootDescriptor(key: root, source: .codex)])
+            try cache.activateChild(rootKey: root, source: .codex, childKey: "original")
+            try cache.activateChild(rootKey: root, source: .codex, childKey: "mirror")
+            try commit([record(id: "shared", timestamp: firstDay)], to: cache, root: root, child: "original")
+            try commit(
+                [record(id: "shared", timestamp: secondDay, provider: "unknown", cached: nil, reasoning: nil)],
+                to: cache, root: root, child: "mirror"
+            )
+            let days = try cache.dailyTotals(sources: [.codex], start: firstDay, end: end, calendar: calendar)
+            try checkEqual(days.map(\.day), [firstDay], "the more complete record belongs to the first day")
+            let models = try cache.dailyModelUsage(
+                sources: [.codex], start: secondDay, end: end, historyStart: firstDay
+            )
+            try check(models.isEmpty, "the second day's drill-down does not count the mirror")
         }
     }
 

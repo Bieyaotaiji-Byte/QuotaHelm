@@ -24,6 +24,17 @@ enum QuotaProviderKind: String, CaseIterable, Identifiable {
             return "OpenCode Go"
         }
     }
+
+    var sortIndex: Int {
+        switch self {
+        case .codex:
+            return 0
+        case .antigravity:
+            return 1
+        case .openCode:
+            return 2
+        }
+    }
 }
 
 enum QuotaSeverity {
@@ -33,15 +44,158 @@ enum QuotaSeverity {
     case unknown
 
     static func make(percent: Double?) -> QuotaSeverity {
-        guard let percent else { return .unknown }
+        guard let percent, percent.isFinite else { return .unknown }
         if percent < 8 { return .critical }
         if percent < 20 { return .low }
         return .normal
     }
+
+    /// A stable ordering for "most urgent first" lists.
+    var sortRank: Int {
+        switch self {
+        case .critical:
+            return 0
+        case .low:
+            return 1
+        case .normal:
+            return 2
+        case .unknown:
+            return 3
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .normal:
+            return "充足"
+        case .low:
+            return "偏低"
+        case .critical:
+            return "临界"
+        case .unknown:
+            return "未知"
+        }
+    }
 }
 
-struct QuotaMeter: Identifiable {
+// MARK: - History
+
+/// One drawable observation inside a quota window. `progress` is measured from
+/// the start of that reset cycle, not from the oldest retained sample, so the
+/// uniform budget line can stay a single honest diagonal.
+struct QuotaHistorySample: Identifiable {
     let id: String
+    let observedAt: Date
+    let remainingPercent: Double
+    /// Clamped 0...1 within the window cycle (or the observed range when the
+    /// provider does not expose a window duration).
+    let progress: Double
+    let resetsAt: Date?
+    let windowDurationMinutes: Int?
+}
+
+/// A render-ready slice of `QuotaHistorySeries`.
+///
+/// The engine decides whether a projection is defensible; this type only
+/// carries it. The mapping additionally refuses a projection with fewer than
+/// two measured points, so a single reading can never become a forecast.
+struct QuotaHistoryPresentation {
+    let samples: [QuotaHistorySample]
+    /// Number of valid points used by the projection, before cycle filtering.
+    let measuredPointCount: Int
+    /// Number of points the engine retained for this window.
+    let totalPointCount: Int
+    let projectedExhaustion: Date?
+    let windowStart: Date?
+    let windowEnd: Date?
+    let windowDurationMinutes: Int?
+    /// True only when both the reset time and the rolling-window duration are
+    /// known. Without both, no uniform budget line is drawn.
+    let usesUniformBudget: Bool
+    let latestObservedAt: Date?
+    let earliestObservedAt: Date?
+    /// Position of "now" on the same 0...1 axis as `samples`.
+    let nowProgress: Double?
+    /// Changes when a new visible sample arrives; drives the one light motion.
+    let sampleToken: String
+    /// The chart contains the current reset cycle, not a mixture of cycles.
+    let isCurrentCycleOnly: Bool
+    /// True when the current cycle has no usable sample yet and the most recent
+    /// retained observations are shown instead.
+    let isFallback: Bool
+    /// True when the provider supplied a reset boundary for this window.
+    let hasKnownCycle: Bool
+    /// Some valid points were omitted to keep the path legible.
+    let truncated: Bool
+
+    init(
+        samples: [QuotaHistorySample] = [],
+        measuredPointCount: Int = 0,
+        totalPointCount: Int = 0,
+        projectedExhaustion: Date? = nil,
+        windowStart: Date? = nil,
+        windowEnd: Date? = nil,
+        windowDurationMinutes: Int? = nil,
+        usesUniformBudget: Bool = false,
+        latestObservedAt: Date? = nil,
+        earliestObservedAt: Date? = nil,
+        nowProgress: Double? = nil,
+        sampleToken: String = "empty",
+        isCurrentCycleOnly: Bool = true,
+        isFallback: Bool = false,
+        hasKnownCycle: Bool = false,
+        truncated: Bool = false
+    ) {
+        self.samples = samples
+        self.measuredPointCount = measuredPointCount
+        self.totalPointCount = totalPointCount
+        self.projectedExhaustion = projectedExhaustion
+        self.windowStart = windowStart
+        self.windowEnd = windowEnd
+        self.windowDurationMinutes = windowDurationMinutes
+        self.usesUniformBudget = usesUniformBudget
+        self.latestObservedAt = latestObservedAt
+        self.earliestObservedAt = earliestObservedAt
+        self.nowProgress = nowProgress
+        self.sampleToken = sampleToken
+        self.isCurrentCycleOnly = isCurrentCycleOnly
+        self.isFallback = isFallback
+        self.hasKnownCycle = hasKnownCycle
+        self.truncated = truncated
+    }
+
+    static let empty = QuotaHistoryPresentation()
+
+    var isEmpty: Bool { samples.isEmpty }
+    var hasMeasuredHistory: Bool { !samples.isEmpty }
+    var canDrawLine: Bool { samples.count >= 2 }
+    var hasProjection: Bool { projectedExhaustion != nil }
+
+    /// True when the projection would fall after this window resets. The UI
+    /// then says so instead of implying that the window will be exhausted.
+    var projectionFallsAfterReset: Bool {
+        guard let projectedExhaustion, let windowEnd else { return false }
+        return projectedExhaustion >= windowEnd
+    }
+
+    func projectionFallsBefore(_ now: Date) -> Bool {
+        guard let projectedExhaustion else { return false }
+        return projectedExhaustion <= now
+    }
+}
+
+// MARK: - Account rows
+
+struct QuotaMeter: Identifiable {
+    /// Unique inside the panel. Window keys can repeat in malformed provider
+    /// data, so the index is part of this identifier while `windowKey` remains
+    /// the stable identity used for focus.
+    let id: String
+    let targetID: String
+    let fingerprint: String
+    /// `QuotaWindow.historyKey`; stable across label rewording.
+    let windowKey: String
+    let windowDurationMinutes: Int?
     /// Localized full name, for the detail screen.
     let label: String
     /// Two or three characters for the compact account row.
@@ -56,6 +210,31 @@ struct QuotaMeter: Identifiable {
     /// 0 = short/core window, 1 = long window, 2 = other. Kept from the raw
     /// label so ranking never depends on a localized display name.
     let rank: Int
+    /// False after the reported reset time, until the next successful refresh.
+    let isResetActive: Bool
+    /// Offline snapshots and unconfigured targets cannot become menu-bar focus.
+    let canFocus: Bool
+    let history: QuotaHistoryPresentation
+
+    var displayTitle: String {
+        guard let groupLabel, !groupLabel.isEmpty else { return label }
+        return "\(groupLabel) · \(label)"
+    }
+
+    var hasPercent: Bool {
+        guard let percent else { return false }
+        return percent.isFinite && (0...100).contains(percent)
+    }
+
+    var valueText: String {
+        if let percent, percent.isFinite {
+            return "\(Int(percent.rounded()))%"
+        }
+        if let remainingText, !remainingText.isEmpty {
+            return remainingText
+        }
+        return "—"
+    }
 }
 
 struct QuotaResetCredit: Identifiable {
@@ -120,10 +299,32 @@ enum QuotaAccountPhase: Equatable {
             return "本地快照"
         }
     }
+
+    var title: String {
+        switch self {
+        case .current:
+            return "实时"
+        case .cached:
+            return "缓存"
+        case .loading:
+            return "查询中"
+        case .failed:
+            return "刷新失败"
+        case .empty:
+            return "无数据"
+        case .unconfigured:
+            return "未配置"
+        case .snapshot:
+            return "快照"
+        }
+    }
+
+    var isLive: Bool { self == .current }
 }
 
 struct QuotaAccountSummary: Identifiable {
     let id: String
+    let fingerprint: String
     let provider: QuotaProviderKind
     let name: String
     let sourceTitle: String
@@ -131,8 +332,11 @@ struct QuotaAccountSummary: Identifiable {
     let phase: QuotaAccountPhase
     let configurationNote: String?
     let windows: [QuotaMeter]
+    /// Highest-priority BY LABEL (short core window first). Kept for callers
+    /// that want a stable "primary" window.
     let primaryMeter: QuotaMeter?
-    let secondaryMeter: QuotaMeter?
+    /// Lowest usable reading, used by the compact row and the focus fallback.
+    let headlineMeter: QuotaMeter?
     let hiddenWindowCount: Int
     let fetchedAt: Date?
     let failureMessage: String?
@@ -149,13 +353,32 @@ struct QuotaAccountSummary: Identifiable {
         return phase.compactNote
     }
 
-    var accessibilitySummary: String {
-        var parts = [name]
-        if let primaryMeter {
-            parts.append(meterAccessibility(primaryMeter))
+    var isLive: Bool {
+        phase == .current && isConfigured && !isSnapshot
+    }
+
+    var canFocus: Bool {
+        isConfigured && !isSnapshot && windows.contains(where: \.canFocus)
+    }
+
+    func meter(windowKey: String) -> QuotaMeter? {
+        windows.first { $0.windowKey == windowKey }
+    }
+
+    /// The meter a row click should promote. A specific pinned window keeps
+    /// its window; otherwise the lowest reading wins so the row and the hero
+    /// never disagree about which number matters.
+    func switchMeter(preferredWindowKey: String? = nil) -> QuotaMeter? {
+        if let preferredWindowKey, let preferred = meter(windowKey: preferredWindowKey) {
+            return preferred
         }
-        if let secondaryMeter {
-            parts.append(meterAccessibility(secondaryMeter))
+        return headlineMeter ?? primaryMeter ?? windows.first
+    }
+
+    var accessibilitySummary: String {
+        var parts = [name, provider.title]
+        if let headlineMeter {
+            parts.append(meterAccessibility(headlineMeter))
         }
         if hiddenWindowCount > 0 {
             parts.append("另有 \(hiddenWindowCount) 个窗口")
@@ -194,10 +417,123 @@ struct QuotaServiceGroup: Identifiable {
     var id: String { provider.rawValue }
 }
 
+// MARK: - Focus
+
+/// The persisted focus identity, detached from a live `QuotaTarget` so views
+/// can keep rendering a stale selection without holding engine state.
+struct QuotaFocusSelection: Equatable {
+    let targetID: String
+    let fingerprint: String
+    let windowKey: String
+
+    init(targetID: String, fingerprint: String, windowKey: String) {
+        self.targetID = targetID
+        self.fingerprint = fingerprint
+        self.windowKey = windowKey
+    }
+
+    init(focus: QuotaFocus) {
+        self.init(
+            targetID: focus.targetID,
+            fingerprint: focus.fingerprint,
+            windowKey: focus.windowKey
+        )
+    }
+
+    init?(meter: QuotaMeter) {
+        guard meter.canFocus else { return nil }
+        self.init(
+            targetID: meter.targetID,
+            fingerprint: meter.fingerprint,
+            windowKey: meter.windowKey
+        )
+    }
+
+    var quotaFocus: QuotaFocus {
+        QuotaFocus(
+            targetID: targetID,
+            fingerprint: fingerprint,
+            windowKey: windowKey
+        )
+    }
+
+    func matches(_ focus: QuotaFocus?) -> Bool {
+        guard let focus else { return false }
+        return targetID == focus.targetID
+            && fingerprint == focus.fingerprint
+            && windowKey == focus.windowKey
+    }
+
+    func matches(_ other: QuotaFocusSelection?) -> Bool {
+        guard let other else { return false }
+        return targetID == other.targetID
+            && fingerprint == other.fingerprint
+            && windowKey == other.windowKey
+    }
+
+    func matches(_ meter: QuotaMeter) -> Bool {
+        targetID == meter.targetID
+            && fingerprint == meter.fingerprint
+            && windowKey == meter.windowKey
+    }
+}
+
+struct QuotaFocusReading {
+    enum Kind {
+        case pinned
+        case candidate
+        case unavailable
+        case empty
+    }
+
+    let kind: Kind
+    /// The stored selection for pinned/unavailable, or the proposed candidate
+    /// for candidate. It is never written to settings by the mapping.
+    let selection: QuotaFocusSelection?
+    let account: QuotaAccountSummary?
+    let meter: QuotaMeter?
+    let reason: String?
+    let attemptedAccountName: String?
+    let attemptedWindowKey: String?
+    /// A safe one-click replacement. Present only when a stale stored focus
+    /// exists and a real candidate was found.
+    let replacement: QuotaFocusSelection?
+
+    var isPinned: Bool { kind == .pinned }
+    var isCandidate: Bool { kind == .candidate }
+    var isUnavailable: Bool { kind == .unavailable }
+
+    var isLow: Bool {
+        guard let percent = meter?.percent else { return false }
+        return percent < 20
+    }
+
+    var badgeText: String {
+        switch kind {
+        case .pinned:
+            return "已固定"
+        case .candidate:
+            return isLow ? "低额度候选" : "最低余量"
+        case .unavailable:
+            return "需要处理"
+        case .empty:
+            return "暂无读数"
+        }
+    }
+
+    var selectionIsStored: Bool { kind == .pinned || kind == .unavailable }
+}
+
+// MARK: - Snapshot
+
 struct QuotaPanelSnapshot {
     let groups: [QuotaServiceGroup]
     let generatedAt: Date
     let isRefreshing: Bool
+    let focus: QuotaFocusReading
+    /// The persisted focus, including an invalid one. Detail pinning compares
+    /// against this rather than against an automatic candidate.
+    let storedFocus: QuotaFocusSelection?
 
     var allAccounts: [QuotaAccountSummary] {
         groups.flatMap(\.accounts)
@@ -214,9 +550,18 @@ struct QuotaPanelSnapshot {
     var failureCount: Int {
         allAccounts.filter { $0.phase == .failed }.count
     }
+    var hasAnyReading: Bool {
+        allAccounts.contains { $0.headlineMeter != nil }
+    }
 
     func account(id: String) -> QuotaAccountSummary? {
         allAccounts.first { $0.id == id }
+    }
+
+    func meter(targetID: String, windowKey: String) -> QuotaMeter? {
+        allAccounts
+            .first { $0.id == targetID }?
+            .meter(windowKey: windowKey)
     }
 }
 
@@ -266,5 +611,23 @@ enum QuotaLabel {
             return result(name, "小时", 0)
         }
         return result(name, name, 2)
+    }
+
+    /// Human duration used by the chart's reset axis. Never guesses a unit for
+    /// a missing or non-positive value.
+    static func duration(minutes: Int?) -> String? {
+        guard let minutes, minutes > 0 else { return nil }
+        if minutes % 1_440 == 0 {
+            return "\(minutes / 1_440) 天"
+        }
+        if minutes % 60 == 0 {
+            return "\(minutes / 60) 小时"
+        }
+        if minutes < 60 {
+            return "\(minutes) 分钟"
+        }
+        let hours = minutes / 60
+        let remainder = minutes % 60
+        return "\(hours) 小时 \(remainder) 分"
     }
 }

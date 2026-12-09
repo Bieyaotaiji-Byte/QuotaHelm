@@ -470,7 +470,7 @@ struct SettingsView: View {
     private var refreshSection: some View {
         SettingsSection(
             title: "刷新策略",
-            subtitle: "面板隐藏时无轮询；额度请求串行，失败按 30 秒起指数退避，最长 15 分钟；429 的 Retry-After 对手动重试同样生效。"
+            subtitle: "首次打开面板后按设定间隔查询额度。请求串行，失败时逐步延长重试间隔。服务器要求的等待时间也适用于手动刷新。"
         ) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -496,7 +496,7 @@ struct SettingsView: View {
                 Divider().opacity(0.5)
 
                 HStack {
-                    Text("清空本地额度缓存")
+                    Text("清空本地额度缓存和历史")
                         .font(.system(size: 11))
                     Spacer()
                     Button("清空") {
@@ -512,7 +512,7 @@ struct SettingsView: View {
         SettingsSection(title: "数据与边界", subtitle: nil) {
             VStack(alignment: .leading, spacing: 5) {
                 bullet("首次打开面板前不查询额度或读取钥匙串。打开后按设置间隔刷新额度，也可手动刷新。")
-                bullet("缓存只含额度标签、数字、重置/获取时间、配置档/账号 UUID、非秘密配置身份，以及用量索引。")
+                bullet("额度历史保存在本机，包含配置身份、窗口标识、剩余百分比、采样和重置时间。")
                 Text(AppPaths.supportDirectory.path)
                     .font(.system(size: 9, design: .monospaced))
                     .foregroundStyle(.secondary)

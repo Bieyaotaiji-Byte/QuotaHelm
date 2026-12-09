@@ -1,4 +1,5 @@
 import Foundation
+import QuotaCore
 import UsageCore
 
 struct CodexProfile: Codable, Identifiable, Equatable {
@@ -44,6 +45,16 @@ struct UsageSourceSetting: Codable, Equatable {
     }
 }
 
+struct QuotaFocus: Codable, Equatable {
+    let targetID: String
+    let fingerprint: String
+    let windowKey: String
+
+    func matches(_ window: QuotaWindow) -> Bool {
+        windowKey == window.historyKey || windowKey == "label:\(window.label.trimmedWhitespace)"
+    }
+}
+
 struct AppSettings: Codable, Equatable {
     /// Bumped when the on-disk shape changes. A v1 blob is decoded only by the
     /// explicit legacy path so a partial decode can never silently drop accounts.
@@ -56,6 +67,7 @@ struct AppSettings: Codable, Equatable {
     var antigravitySnapshots: [AntigravitySnapshot]
     var usageSources: [String: UsageSourceSetting]
     var refreshIntervalMinutes: Int
+    var quotaFocus: QuotaFocus?
     /// Set once by the v1 migration. The first panel/settings open then checks
     /// only whether the legacy fixed Keychain item exists (attributes, never
     /// data) and adopts it as an account when present. The item itself is never
@@ -71,7 +83,8 @@ struct AppSettings: Codable, Equatable {
         antigravitySnapshots: [AntigravitySnapshot] = [],
         usageSources: [String: UsageSourceSetting] = [:],
         refreshIntervalMinutes: Int = 5,
-        legacyOpenCodeKeyProbePending: Bool = false
+        legacyOpenCodeKeyProbePending: Bool = false,
+        quotaFocus: QuotaFocus? = nil
     ) {
         self.schemaVersion = Self.currentSchemaVersion
         self.codexProfiles = codexProfiles
@@ -81,6 +94,7 @@ struct AppSettings: Codable, Equatable {
         self.usageSources = usageSources
         self.refreshIntervalMinutes = refreshIntervalMinutes
         self.legacyOpenCodeKeyProbePending = legacyOpenCodeKeyProbePending
+        self.quotaFocus = quotaFocus
     }
 
     init(from decoder: Decoder) throws {
@@ -101,6 +115,7 @@ struct AppSettings: Codable, Equatable {
         antigravitySnapshots = try container.decodeIfPresent([AntigravitySnapshot].self, forKey: .antigravitySnapshots) ?? []
         usageSources = try container.decodeIfPresent([String: UsageSourceSetting].self, forKey: .usageSources) ?? [:]
         refreshIntervalMinutes = try container.decodeIfPresent(Int.self, forKey: .refreshIntervalMinutes) ?? 5
+        quotaFocus = try? container.decodeIfPresent(QuotaFocus.self, forKey: .quotaFocus)
         legacyOpenCodeKeyProbePending = try container.decodeIfPresent(
             Bool.self,
             forKey: .legacyOpenCodeKeyProbePending

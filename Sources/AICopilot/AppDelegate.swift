@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var escapeMonitor: Any?
     private var subscriptions = Set<AnyCancellable>()
     private var glyphSignature = ""
+    private var statusExpiryTask: Task<Void, Never>?
+    private var statusExpiryAt: Date?
     /// One authorized refresh loop, started only after the first user-visible
     /// panel open has run the existing local permission probe.
     private var quotaRefreshTask: Task<Void, Never>?
@@ -30,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        statusExpiryTask?.cancel()
         quotaRefreshTask?.cancel()
         quotaRefreshTask = nil
         model.quota.stop()
@@ -51,9 +54,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         refreshStatusItem(force: true)
 
         escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 53 else { return event }
-            Task { @MainActor in
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if event.keyCode == 53 {
                 self?.closePanel()
+                return nil
+            }
+            guard modifiers == .command else { return event }
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "r":
+                if !event.isARepeat { self?.refreshPanel() }
+            case ",":
+                if !event.isARepeat { self?.showSettings() }
+            default: return event
             }
             return nil
         }
@@ -73,8 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     // MARK: Status item
 
     private func configureStatusItem() {
-        // Variable length is required for icon + percentage. The title is the
-        // shortest live percentage (or "—"); the template glyph keeps its
+        // Variable length is required for icon + percentage. The title is a
+        // live percentage (or "—"); the template glyph keeps its
         // system tint in both light and dark menu bars.
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
@@ -97,24 +109,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     /// cadence is the user-authorized background refresh started after the
     /// first panel open, and it produces the same publisher events.
     private func refreshStatusItem(force: Bool = false) {
-        let digest = BrandQuotaDigest.make(
-            quota: model.quota,
-            settings: model.settingsStore.settings
-        )
-        let signature = digest.menuBarSignature
+        let now = Date()
+        let settings = model.settingsStore.settings
+        let digest = BrandQuotaDigest.make(quota: model.quota, settings: settings, now: now)
+        let focus = QuotaFocusMenuBarReading.make(quota: model.quota, settings: settings, now: now)
+        let state = focus?.state ?? digest.menuBarState
+        let text = focus?.text ?? digest.menuBarPercentText
+        let toolTip = focus?.toolTip ?? digest.menuBarToolTip
+        let signature = focus.map { "\($0.state)|\($0.text)|\($0.toolTip)" } ?? digest.menuBarSignature
+        scheduleStatusExpiry(focus?.expiresAt)
         guard force || signature != glyphSignature else { return }
         glyphSignature = signature
 
         guard let item = statusItem, let button = item.button else { return }
-        button.image = BrandMenuBarGlyph.image(digest.menuBarState)
+        button.image = BrandMenuBarGlyph.image(state)
         button.font = BrandMenuBarPercent.font
-        button.title = digest.menuBarPercentText
-        button.toolTip = digest.menuBarToolTip
-        button.setAccessibilityLabel(digest.menuBarAccessibilityText)
-        button.setAccessibilityHelp(digest.menuBarToolTip)
+        button.title = text
+        button.toolTip = toolTip
+        button.setAccessibilityLabel(focus?.toolTip ?? digest.menuBarAccessibilityText)
+        button.setAccessibilityHelp(toolTip)
         // Reassert variable length after a digit change so the item adopts the
         // new title width immediately and never clips the last character.
         item.length = NSStatusItem.variableLength
+    }
+
+    /// A focused reading expires even if its next eligible request is delayed.
+    /// The one-shot wakeup updates presentation only.
+    private func scheduleStatusExpiry(_ deadline: Date?) {
+        guard statusExpiryAt != deadline else { return }
+        statusExpiryAt = deadline
+        statusExpiryTask?.cancel()
+        statusExpiryTask = nil
+        guard let deadline else { return }
+        statusExpiryTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.statusExpiryAt = nil
+            self.statusExpiryTask = nil
+            self.refreshStatusItem()
+        }
     }
 
     private func observeQuota() {
@@ -227,6 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         }
         guard let button = statusItem?.button else { return }
         let panel = panelIfNeeded()
+        panel.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         // This is the existing local permission probe plus the non-manual
         // initial refresh. Only after it has run may the background loop start.
@@ -237,6 +275,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     private func closePanel() {
         popover?.performClose(nil)
+    }
+
+    private func refreshPanel() {
+        switch model.selectedTab {
+        case .quota: model.quota.manualRefresh()
+        case .usage: model.usage.scan(manual: true)
+        }
     }
 
     private func panelIfNeeded() -> NSPopover {
@@ -252,7 +297,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let controller = NSHostingController(rootView: root)
         let created = NSPopover()
         created.behavior = .transient
-        created.animates = true
         created.contentSize = NSSize(
             width: BrandPanelMetrics.width,
             height: BrandPanelMetrics.height
@@ -266,6 +310,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private func showContextMenu() {
         let menu = NSMenu()
         menu.addItem(withTitle: "打开面板", action: #selector(menuOpenPanel), keyEquivalent: "")
+        if model.settingsStore.settings.quotaFocus != nil {
+            menu.addItem(withTitle: "显示最低剩余额度", action: #selector(menuClearQuotaFocus), keyEquivalent: "")
+        }
         menu.addItem(withTitle: "设置…", action: #selector(menuOpenSettings), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 QuotaHelm", action: #selector(menuQuit), keyEquivalent: "")
@@ -287,6 +334,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     @objc private func menuOpenSettings() {
         showSettings()
+    }
+
+    @objc private func menuClearQuotaFocus() {
+        model.settingsStore.settings.quotaFocus = nil
     }
 
     @objc private func menuQuit() {

@@ -81,6 +81,23 @@ enum PanelPalette {
         dark: rgb(0.42, 0.80, 0.56)
     )
 
+    /// Prediction is deliberately not the warning colour: it is an estimate,
+    /// not a failure. The chart and the copy both say so.
+    static let projection = dynamic(
+        light: rgb(0.20, 0.43, 0.56),
+        dark: rgb(0.55, 0.78, 0.88)
+    )
+
+    static let chartGrid = dynamic(
+        light: rgb(0.06, 0.13, 0.20, 0.070),
+        dark: rgb(0.80, 0.89, 0.98, 0.085)
+    )
+
+    static let chartBaseline = dynamic(
+        light: rgb(0.06, 0.13, 0.20, 0.16),
+        dark: rgb(0.80, 0.89, 0.98, 0.18)
+    )
+
     /// Reduce Transparency replaces the material with an opaque plate that
     /// still keeps the tiny cool wash, so the layout does not change shape.
     static let opaqueBackdrop = dynamic(
@@ -109,6 +126,52 @@ extension QuotaProviderKind {
             return "atom"
         case .openCode:
             return "key"
+        }
+    }
+}
+
+extension QuotaAccountPhase {
+    var tint: Color {
+        switch self {
+        case .current:
+            return PanelPalette.success
+        case .cached:
+            return PanelPalette.warning
+        case .loading:
+            return PanelPalette.accent
+        case .failed:
+            return PanelPalette.danger
+        case .empty, .unconfigured, .snapshot:
+            return PanelPalette.inkTertiary
+        }
+    }
+}
+
+extension QuotaSeverity {
+    var tint: Color {
+        switch self {
+        case .normal:
+            return PanelPalette.accent
+        case .low:
+            return PanelPalette.warning
+        case .critical:
+            return PanelPalette.danger
+        case .unknown:
+            return PanelPalette.inkTertiary
+        }
+    }
+
+    /// Tracks are quieter than text so the number remains the loudest thing.
+    var trackTint: Color {
+        switch self {
+        case .normal:
+            return PanelPalette.accent.opacity(0.78)
+        case .low:
+            return PanelPalette.warning
+        case .critical:
+            return PanelPalette.danger
+        case .unknown:
+            return PanelPalette.track
         }
     }
 }
@@ -250,10 +313,15 @@ struct PanelTag: View {
     let text: String
     var tint: Color = PanelPalette.inkSecondary
     var dot: Bool = true
+    var symbol: String?
+    var emphasised: Bool = false
 
     var body: some View {
-        HStack(spacing: 3) {
-            if dot {
+        HStack(spacing: 3.5) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 7.5, weight: .semibold))
+            } else if dot {
                 Circle()
                     .fill(tint)
                     .frame(width: 3.5, height: 3.5)
@@ -263,11 +331,15 @@ struct PanelTag: View {
                 .lineLimit(1)
         }
         .foregroundStyle(tint)
-        .padding(.horizontal, 5)
-        .padding(.vertical, 1.5)
+        .padding(.horizontal, 5.5)
+        .padding(.vertical, 1.8)
         .background(
             Capsule(style: .continuous)
-                .fill(tint.opacity(0.10))
+                .fill(tint.opacity(emphasised ? 0.16 : 0.10))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(tint.opacity(emphasised ? 0.24 : 0.10), lineWidth: 0.5)
         )
         .accessibilityElement(children: .combine)
     }
@@ -425,5 +497,131 @@ struct PanelFootnote: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)
             .help(help ?? text)
+    }
+}
+
+// MARK: - Hero surface
+//
+// Keep the translucent plate above the popover's native material. The chart
+// and reading sit on a stable surface in both appearances.
+
+struct PanelHeroSurface<Content: View>: View {
+    private let tint: Color
+    private let padding: CGFloat
+    private let content: Content
+
+    init(
+        tint: Color = PanelPalette.accent,
+        padding: CGFloat = 12,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.tint = tint
+        self.padding = padding
+        self.content = content()
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
+
+        content
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                ZStack {
+                    shape.fill(PanelPalette.surface)
+                    shape.fill(
+                        LinearGradient(
+                            colors: [tint.opacity(0.085), tint.opacity(0.012)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                }
+            }
+            .overlay {
+                shape.strokeBorder(tint.opacity(0.16), lineWidth: 0.75)
+            }
+    }
+}
+
+// MARK: - Small chart parts
+
+/// A two-colour line key for the measured / uniform-budget legend. The dashed
+/// version uses real gaps rather than a low-opacity solid line, so it survives
+/// Reduce Transparency and greyscale.
+struct PanelLineSwatch: View {
+    let tint: Color
+    var dashed: Bool = false
+    var width: CGFloat = 15
+
+    var body: some View {
+        Group {
+            if dashed {
+                HStack(spacing: 2.2) {
+                    ForEach(0..<5, id: \.self) { _ in
+                        Capsule(style: .continuous)
+                            .fill(tint)
+                            .frame(width: 1.8, height: 1.4)
+                    }
+                }
+                .frame(width: width, alignment: .leading)
+            } else {
+                Capsule(style: .continuous)
+                    .fill(tint)
+                    .frame(width: width, height: 1.6)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// A pin-style button used by the detail header. Plain button styling keeps it
+/// native; the background only appears for the pinned state or on hover.
+struct PanelFocusButton: View {
+    let isPinned: Bool
+    let isEnabled: Bool
+    let help: String
+    let action: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 9, weight: .semibold))
+                Text(isPinned ? "已固定" : "固定")
+                    .font(.system(size: 9.5, weight: .medium))
+            }
+            .foregroundStyle(
+                !isEnabled
+                    ? Color.secondary
+                    : (isPinned ? PanelPalette.accent : Color.secondary)
+            )
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(
+                        isPinned
+                            ? PanelPalette.accent.opacity(0.12)
+                            : (hovering && isEnabled ? PanelPalette.surfaceHover : PanelPalette.surfaceQuiet)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        isPinned ? PanelPalette.accent.opacity(0.20) : PanelPalette.hairline,
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.45)
+        .onHover { hovering = $0 }
+        .help(help)
+        .accessibilityLabel(help)
     }
 }

@@ -45,9 +45,8 @@ struct PopoverRootView: View {
         case .quota:
             if quota.isRefreshing { return "正在刷新额度…" }
             guard digest.hasTargets else { return "尚未配置额度来源" }
-            if let minimum = digest.minimum {
-                var parts = ["最低 \(Int(minimum.rounded()))%"]
-                if digest.liveCount > 0 { parts.append("\(digest.liveCount) 个服务实时") }
+            if digest.liveCount > 0 {
+                var parts = ["\(digest.liveCount) 个服务实时"]
                 if digest.staleCount > 0 { parts.append("\(digest.staleCount) 个缓存") }
                 return parts.joined(separator: " · ")
             }

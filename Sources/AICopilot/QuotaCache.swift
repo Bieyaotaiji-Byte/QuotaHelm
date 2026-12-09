@@ -27,6 +27,16 @@ final class QuotaCacheStore {
         load()
     }
 
+    /// History lives beside the quota cache and is named after it, so a test or
+    /// an alternate cache location never falls back to the real
+    /// application-support file and two caches in one directory do not share a
+    /// history ledger. The app therefore uses `quota-cache-history.json`.
+    var historyURL: URL {
+        let stem = url.deletingPathExtension().lastPathComponent
+        return url.deletingLastPathComponent()
+            .appendingPathComponent("\(stem)-history.json")
+    }
+
     /// Raw diagnostic access. Production code must use the identity-verified
     /// overload below; this accessor does not decide whether an entry is valid.
     func entry(for key: String) -> CachedQuotaEntry? {

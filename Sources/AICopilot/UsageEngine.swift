@@ -81,6 +81,25 @@ protocol UsageScanningStore: Sendable {
         since: Date,
         calendar: Calendar
     ) async throws -> [UsageDailyRequestCount]?
+
+    /// Deduplicated totals over an explicit half-open interval. The default
+    /// adapts a request-only store so older test doubles keep working; token
+    /// counters then stay nil (unknown) instead of being invented as zero.
+    func dailyTotals(
+        sources: [UsageSource],
+        start: Date,
+        end: Date,
+        calendar: Calendar
+    ) async throws -> [UsageDailyTotals]?
+
+    /// Per source/provider/model rows for one explicit day interval. The
+    /// default reports "no detail" so the heatmap can say so in place.
+    func dailyModelUsage(
+        sources: [UsageSource],
+        start: Date,
+        end: Date,
+        historyStart: Date?
+    ) async throws -> [UsageDailyModelUsage]?
 }
 
 extension UsageScanningStore {
@@ -89,6 +108,52 @@ extension UsageScanningStore {
         since: Date,
         calendar: Calendar
     ) async throws -> [UsageDailyRequestCount]? {
+        nil
+    }
+
+    func dailyTotals(
+        sources: [UsageSource],
+        start: Date,
+        end: Date,
+        calendar: Calendar
+    ) async throws -> [UsageDailyTotals]? {
+        guard !sources.isEmpty else { return [] }
+        var totals: [UsageDailyTotals] = []
+        var supported = false
+        for source in sources {
+            guard let rows = try await dailyRequestCounts(
+                source: source,
+                since: start,
+                calendar: calendar
+            ) else {
+                continue
+            }
+            supported = true
+            totals += rows.compactMap { row in
+                guard row.source == source,
+                      row.day >= start,
+                      row.day < end else {
+                    return nil
+                }
+                return UsageDailyTotals(
+                    source: source,
+                    day: row.day,
+                    requests: row.requests,
+                    inputTokens: nil,
+                    outputTokens: nil,
+                    cachedInputTokens: nil
+                )
+            }
+        }
+        return supported ? totals : nil
+    }
+
+    func dailyModelUsage(
+        sources: [UsageSource],
+        start: Date,
+        end: Date,
+        historyStart: Date?
+    ) async throws -> [UsageDailyModelUsage]? {
         nil
     }
 }
@@ -120,14 +185,41 @@ final class UsageEngine: ObservableObject {
     @Published private(set) var activeSource: UsageSource = .codex {
         didSet {
             guard oldValue != activeSource else { return }
+            guard case let .source(current) = heatmapScope, current == oldValue else {
+                // The overview is independent of the source picker. The view
+                // switches the scope explicitly when it leaves the overview.
+                return
+            }
+            heatmapScope = .source(activeSource)
             clearDailyDetail()
             refreshDailyIfNeeded()
         }
     }
     @Published private(set) var summaries: [UsageSummary] = []
+    /// Request-count compatibility view derived from `dailyTotals`. Existing
+    /// callers and tests can keep reading it; the heatmap itself uses the
+    /// richer rows below.
     @Published private(set) var dailyCounts: [UsageDailyRequestCount] = []
+    @Published private(set) var dailyTotals: [UsageDailyTotals] = []
     @Published private(set) var dailyPhase: UsageDailyPhase = .idle
+    /// Scope the current `dailyTotals` belong to. The view compares it with
+    /// the page it is drawing so a fast overview/source switch cannot show
+    /// one scope's rows under the other scope's heading for a frame.
+    @Published private(set) var dailyScope: UsageHeatmapScope?
     @Published private(set) var dailyError: String?
+
+    /// Which scope the heatmap is showing: the multi-source overview or one
+    /// configured source. It is independent from `activeSource` so browsing
+    /// the overview never loses the source the user last opened.
+    @Published private(set) var heatmapScope: UsageHeatmapScope = .source(.codex)
+    /// The selected local day (local midnight) and its source/model detail.
+    @Published private(set) var selectedHeatmapDay: Date?
+    @Published private(set) var dayDetail: [UsageDailyModelUsage] = []
+    @Published private(set) var dayDetailPhase: UsageDayDetailPhase = .idle
+    @Published private(set) var dayDetailError: String?
+    /// Bumped only when the displayed rows really changed. The view uses it to
+    /// run a short, optional transition; selection itself never animates.
+    @Published private(set) var heatmapRevision = 0
     @Published private(set) var phase: UsageScanPhase = .idle
     @Published private(set) var lastScanAt: Date?
     @Published private(set) var failures: [String] = []
@@ -144,9 +236,18 @@ final class UsageEngine: ObservableObject {
     }
 
     private struct DailyRequest {
+        let generation: Int
         let epoch: Int
-        let source: UsageSource
+        let scopeKey: String
         let windowStart: Date
+    }
+
+    private struct DayDetailRequest {
+        let generation: Int
+        let epoch: Int
+        let scopeKey: String
+        let day: Date
+        let end: Date
     }
 
     private let storeFactory: () -> any UsageScanningStore
@@ -159,6 +260,12 @@ final class UsageEngine: ObservableObject {
     private var dailyTask: Task<Void, Never>?
     private var loadingDailyRequest: DailyRequest?
     private var loadedDailyWindowStart: Date?
+    private var loadedDailyScopeKey: String?
+    private var dailyGeneration = 0
+    private var dayDetailTask: Task<Void, Never>?
+    private var loadingDayDetailRequest: DayDetailRequest?
+    private var loadedDayDetailKey: String?
+    private var dayDetailGeneration = 0
     private var pendingScan = false
     private var needsScan = false
     private var dataEpoch = 0
@@ -181,6 +288,26 @@ final class UsageEngine: ObservableObject {
 
     var visibleSummaries: [UsageSummary] {
         summaries.filter { $0.source == activeSource }
+    }
+
+    var heatmapCalendar: Calendar { calendar }
+
+    /// Sources the current heatmap scope may read. The overview is restricted
+    /// to configured dashboard sources, which already excludes the legacy
+    /// CC Switch database; the separate OpenCode workspace report is not part
+    /// of this store at all. A single-source scope must still be configured,
+    /// so a removed path cannot keep answering from stale cache rows.
+    var heatmapSources: [UsageSource] {
+        switch heatmapScope {
+        case .overview:
+            return configuredSources.filter { UsageSource.dashboardSources.contains($0) }
+        case let .source(source):
+            guard UsageSource.dashboardSources.contains(source),
+                  configuredSources.contains(source) else {
+                return []
+            }
+            return [source]
+        }
     }
 
     var totals: UsageTotals {
@@ -257,11 +384,61 @@ final class UsageEngine: ObservableObject {
         if !configured.contains(activeSource) {
             activeSource = configured.first ?? activeSource
         }
+        if case let .source(source) = heatmapScope,
+           !configured.contains(source) {
+            heatmapScope = configured.isEmpty ? .overview : .source(activeSource)
+        }
     }
 
     func selectSource(_ source: UsageSource) {
         guard source != activeSource else { return }
         activeSource = source
+    }
+
+    /// Switches the heatmap between the multi-source overview and one source.
+    /// The selected day stays if it is still inside the 30-day window; only
+    /// the query scope changes, and no source log is re-imported.
+    func setHeatmapScope(_ scope: UsageHeatmapScope) {
+        var normalized = scope
+        if case let .source(source) = scope,
+           !configuredSources.contains(source) {
+            normalized = .overview
+        }
+        guard normalized != heatmapScope else {
+            refreshDailyIfNeeded()
+            return
+        }
+        clearDailyDetail()
+        heatmapScope = normalized
+        clampSelectedHeatmapDay()
+        refreshDailyIfNeeded()
+    }
+
+    /// Selects one local day and asks the store for that day's deduplicated
+    /// source/model rows over `[dayStart, nextDayStart)`. Selecting never calls
+    /// `refresh(locations:)`; a cache that already has the data answers it.
+    func selectHeatmapDay(_ date: Date?) {
+        guard let date else {
+            selectedHeatmapDay = nil
+            clearDayDetail()
+            return
+        }
+        let normalized = normalizedHeatmapDay(date)
+        if selectedHeatmapDay == normalized,
+           dayDetailPhase == .loading || dayDetailPhase == .ready || dayDetailPhase == .unavailable {
+            return
+        }
+        selectedHeatmapDay = normalized
+        clearDayDetail()
+        refreshDayDetailIfNeeded(force: true)
+    }
+
+    /// Retries only the selected day's detail. Ordinary totals and the local
+    /// usage cache stay untouched.
+    func retryDayDetail() {
+        guard selectedHeatmapDay != nil else { return }
+        clearDayDetail()
+        refreshDayDetailIfNeeded(force: true)
     }
 
     /// Called when the usage tab becomes visible. Scanning stays local-only and
@@ -274,6 +451,7 @@ final class UsageEngine: ObservableObject {
         }
         if let lastScanAt, Date().timeIntervalSince(lastScanAt) < Self.scanTTL {
             refreshDailyIfNeeded()
+            refreshDayDetailIfNeeded()
             return
         }
         requestScan()
@@ -374,10 +552,19 @@ final class UsageEngine: ObservableObject {
         // A daily query started under the previous epoch cannot be applied to
         // the refreshed cache; drop it and let the post-scan pass reload. The
         // window marker is cleared so even an already-loaded grid is re-read
-        // after the scan, because the cache may have gained rows.
+        // after the scan, because the cache may have gained rows. The previous
+        // rows stay on screen, labelled 更新中, until the replacement lands.
+        dailyGeneration &+= 1
         dailyTask?.cancel()
         dailyTask = nil
+        loadingDailyRequest = nil
         loadedDailyWindowStart = nil
+        loadedDailyScopeKey = nil
+        dayDetailGeneration &+= 1
+        dayDetailTask?.cancel()
+        dayDetailTask = nil
+        loadingDayDetailRequest = nil
+        loadedDayDetailKey = nil
 
         needsScan = false
         phase = .scanning
@@ -473,6 +660,7 @@ final class UsageEngine: ObservableObject {
                 querySummaries()
             }
             refreshDailyIfNeeded()
+            refreshDayDetailIfNeeded()
         }
     }
 
@@ -542,82 +730,178 @@ final class UsageEngine: ObservableObject {
     // MARK: - Daily detail (heatmap)
 
     /// Reloads only when the current panel session cannot already answer for
-    /// this source and local day window. A failed or unsupported query is
-    /// retried on the next explicit appearance/retry, never in the background.
+    /// this heatmap scope and local day window. A failed or unsupported query
+    /// is retried on the next explicit appearance/retry, never in the
+    /// background.
     private func refreshDailyIfNeeded() {
         guard activeScan == nil, !needsScan else { return }
         guard hasScanned else {
             clearDailyDetail()
             return
         }
-        let start = UsageHeatmapWindow.startDate(now: Date(), calendar: calendar)
+        clampSelectedHeatmapDay()
+
+        let now = Date()
+        let start = UsageHeatmapWindow.startDate(now: now, calendar: calendar)
+        let end = UsageHeatmapWindow.endDate(now: now, calendar: calendar)
+        let sources = heatmapSources
+        let scopeKey = Self.scopeKey(for: sources)
+
         if dailyPhase == .loading,
            let loading = loadingDailyRequest,
+           loading.generation == dailyGeneration,
            loading.epoch == dataEpoch,
-           loading.source == activeSource,
+           loading.scopeKey == scopeKey,
            loading.windowStart == start {
             // This exact query is already in flight.
+            refreshDayDetailIfNeeded()
             return
         }
-        if dailyPhase == .idle || dailyPhase == .failed || loadedDailyWindowStart != start {
-            refreshDailyDetail(windowStart: start)
+        if dailyPhase == .idle
+            || dailyPhase == .failed
+            || loadedDailyWindowStart != start
+            || loadedDailyScopeKey != scopeKey {
+            refreshDailyDetail(
+                windowStart: start,
+                windowEnd: end,
+                sources: sources,
+                scopeKey: scopeKey
+            )
+        } else {
+            refreshDayDetailIfNeeded()
         }
     }
 
-    private func refreshDailyDetail(windowStart: Date) {
-        guard activeScan == nil, !needsScan, hasScanned, let store else {
+    private func refreshDailyDetail(
+        windowStart: Date,
+        windowEnd: Date,
+        sources: [UsageSource],
+        scopeKey: String
+    ) {
+        guard activeScan == nil, !needsScan, hasScanned else {
             clearDailyDetail()
             return
         }
-        let source = activeSource
+        guard let store, !sources.isEmpty else {
+            dailyGeneration &+= 1
+            dailyTask?.cancel()
+            dailyTask = nil
+            loadingDailyRequest = nil
+            dailyTotals = []
+            dailyCounts = []
+            dailyPhase = .unavailable
+            dailyScope = heatmapScope
+            dailyError = nil
+            loadedDailyWindowStart = windowStart
+            loadedDailyScopeKey = scopeKey
+            refreshDayDetailIfNeeded()
+            return
+        }
+
         let epoch = dataEpoch
         let calendar = calendar
+        dailyGeneration &+= 1
+        let generation = dailyGeneration
         dailyTask?.cancel()
         dailyPhase = .loading
+        dailyScope = heatmapScope
         dailyError = nil
-        loadingDailyRequest = DailyRequest(epoch: epoch, source: source, windowStart: windowStart)
+        loadingDailyRequest = DailyRequest(
+            generation: generation,
+            epoch: epoch,
+            scopeKey: scopeKey,
+            windowStart: windowStart
+        )
 
         dailyTask = Task { [weak self] in
             do {
-                let result = try await store.dailyRequestCounts(
-                    source: source,
-                    since: windowStart,
+                let result = try await store.dailyTotals(
+                    sources: sources,
+                    start: windowStart,
+                    end: windowEnd,
                     calendar: calendar
                 )
-                guard let self, self.isCurrentDailyAttempt(source: source, epoch: epoch) else {
+                guard let self, self.isCurrentDailyAttempt(
+                    generation: generation,
+                    epoch: epoch,
+                    scopeKey: scopeKey,
+                    windowStart: windowStart
+                ) else {
                     return
                 }
                 self.loadingDailyRequest = nil
                 if let result {
                     // Never let a misbehaving store paint another source's
-                    // rows into the current source's heatmap.
-                    self.dailyCounts = result.filter { $0.source == source }
+                    // rows into this scope. Totals are also kept inside the
+                    // exact half-open interval that was requested.
+                    let allowed = Set(sources)
+                    let filtered = result
+                        .filter {
+                            allowed.contains($0.source)
+                                && $0.day >= windowStart
+                                && $0.day < windowEnd
+                        }
+                        .sorted {
+                            if $0.source.rawValue != $1.source.rawValue {
+                                return $0.source.rawValue < $1.source.rawValue
+                            }
+                            return $0.day < $1.day
+                        }
+                    if self.dailyTotals != filtered {
+                        self.dailyTotals = filtered
+                        self.heatmapRevision &+= 1
+                    }
+                    self.dailyCounts = Self.requestCounts(from: filtered, calendar: calendar)
                     self.dailyPhase = .ready
                     self.loadedDailyWindowStart = windowStart
+                    self.loadedDailyScopeKey = scopeKey
+                    self.refreshDayDetailIfNeeded()
                 } else {
-                    self.dailyCounts = []
+                    if !self.dailyTotals.isEmpty {
+                        self.dailyTotals = []
+                        self.dailyCounts = []
+                        self.heatmapRevision &+= 1
+                    }
                     self.dailyPhase = .unavailable
                     self.loadedDailyWindowStart = windowStart
+                    self.loadedDailyScopeKey = scopeKey
+                    self.refreshDayDetailIfNeeded()
                 }
             } catch is CancellationError {
                 // A replaced query must not overwrite the newer state.
             } catch {
-                guard let self, self.isCurrentDailyAttempt(source: source, epoch: epoch) else {
+                guard let self, self.isCurrentDailyAttempt(
+                    generation: generation,
+                    epoch: epoch,
+                    scopeKey: scopeKey,
+                    windowStart: windowStart
+                ) else {
                     return
                 }
                 self.loadingDailyRequest = nil
                 // Keep ordinary summaries intact: daily detail has its own
                 // state and its own inline message.
-                self.dailyCounts = []
+                if !self.dailyTotals.isEmpty {
+                    self.dailyTotals = []
+                    self.dailyCounts = []
+                    self.heatmapRevision &+= 1
+                }
                 self.dailyPhase = .failed
                 self.dailyError = "每日明细读取失败，普通汇总不受影响。"
             }
         }
     }
 
-    private func isCurrentDailyAttempt(source: UsageSource, epoch: Int) -> Bool {
-        guard dataEpoch == epoch,
-              activeSource == source,
+    private func isCurrentDailyAttempt(
+        generation: Int,
+        epoch: Int,
+        scopeKey: String,
+        windowStart: Date
+    ) -> Bool {
+        guard generation == dailyGeneration,
+              dataEpoch == epoch,
+              Self.scopeKey(for: heatmapSources) == scopeKey,
+              dailyPhase == .loading,
               activeScan == nil,
               !needsScan,
               !Task.isCancelled else {
@@ -626,14 +910,265 @@ final class UsageEngine: ObservableObject {
         return true
     }
 
+    // MARK: - Selected day
+
+    /// Re-reads only the selected day's source/model rows. The interval is
+    /// explicit and half-open; `calendar.date(byAdding:)` is what keeps a DST
+    /// day 23 or 25 hours long.
+    private func refreshDayDetailIfNeeded(force: Bool = false) {
+        guard hasScanned, activeScan == nil, !needsScan else { return }
+        guard let day = selectedHeatmapDay else {
+            clearDayDetail()
+            return
+        }
+        let sources = heatmapSources
+        let scopeKey = Self.scopeKey(for: sources)
+        let key = Self.dayDetailKey(
+            epoch: dataEpoch,
+            scopeKey: scopeKey,
+            day: day
+        )
+        let interval = UsageHeatmapWindow.dayInterval(for: day, calendar: calendar)
+        guard interval.end > interval.start else {
+            dayDetail = []
+            dayDetailPhase = .unavailable
+            dayDetailError = nil
+            loadedDayDetailKey = key
+            return
+        }
+        guard !sources.isEmpty else {
+            dayDetail = []
+            dayDetailPhase = .unavailable
+            dayDetailError = nil
+            loadedDayDetailKey = key
+            return
+        }
+        if !force {
+            if let loading = loadingDayDetailRequest,
+               loading.generation == dayDetailGeneration,
+               loading.epoch == dataEpoch,
+               loading.scopeKey == scopeKey,
+               loading.day == day {
+                return
+            }
+            if loadedDayDetailKey == key,
+               dayDetailPhase == .ready || dayDetailPhase == .unavailable {
+                return
+            }
+        }
+        loadDayDetail(
+            day: interval.start,
+            end: interval.end,
+            sources: sources,
+            scopeKey: scopeKey,
+            key: key
+        )
+    }
+
+    private func loadDayDetail(
+        day: Date,
+        end: Date,
+        sources: [UsageSource],
+        scopeKey: String,
+        key: String
+    ) {
+        guard activeScan == nil, !needsScan, hasScanned else { return }
+        guard let store else {
+            dayDetail = []
+            dayDetailPhase = .unavailable
+            dayDetailError = nil
+            loadedDayDetailKey = key
+            return
+        }
+        let epoch = dataEpoch
+        dayDetailGeneration &+= 1
+        let generation = dayDetailGeneration
+        dayDetailTask?.cancel()
+        dayDetail = []
+        dayDetailPhase = .loading
+        dayDetailError = nil
+        loadingDayDetailRequest = DayDetailRequest(
+            generation: generation,
+            epoch: epoch,
+            scopeKey: scopeKey,
+            day: day,
+            end: end
+        )
+
+        let historyStart = min(loadedDailyWindowStart ?? UsageHeatmapWindow.startDate(calendar: calendar), day)
+        dayDetailTask = Task { [weak self] in
+            do {
+                let result = try await store.dailyModelUsage(
+                    sources: sources,
+                    start: day,
+                    end: end,
+                    historyStart: historyStart
+                )
+                guard let self, self.isCurrentDayDetailAttempt(
+                    generation: generation,
+                    epoch: epoch,
+                    scopeKey: scopeKey,
+                    day: day,
+                    end: end
+                ) else {
+                    return
+                }
+                self.loadingDayDetailRequest = nil
+                if let result {
+                    let allowed = Set(sources)
+                    let filtered = result
+                        .filter { allowed.contains($0.source) }
+                        .sorted(by: Self.detailSort)
+                    if self.dayDetail != filtered {
+                        self.dayDetail = filtered
+                        self.heatmapRevision &+= 1
+                    }
+                    self.dayDetailPhase = .ready
+                    self.loadedDayDetailKey = key
+                } else {
+                    if !self.dayDetail.isEmpty {
+                        self.dayDetail = []
+                        self.heatmapRevision &+= 1
+                    }
+                    self.dayDetailPhase = .unavailable
+                    self.loadedDayDetailKey = key
+                }
+            } catch is CancellationError {
+                // A newer selection owns the state now.
+            } catch {
+                guard let self, self.isCurrentDayDetailAttempt(
+                    generation: generation,
+                    epoch: epoch,
+                    scopeKey: scopeKey,
+                    day: day,
+                    end: end
+                ) else {
+                    return
+                }
+                self.loadingDayDetailRequest = nil
+                if !self.dayDetail.isEmpty {
+                    self.dayDetail = []
+                    self.heatmapRevision &+= 1
+                }
+                self.dayDetailPhase = .failed
+                self.dayDetailError = "当日明细读取失败；汇总数字不受影响。"
+            }
+        }
+    }
+
+    private func isCurrentDayDetailAttempt(
+        generation: Int,
+        epoch: Int,
+        scopeKey: String,
+        day: Date,
+        end: Date
+    ) -> Bool {
+        guard generation == dayDetailGeneration,
+              dataEpoch == epoch,
+              selectedHeatmapDay == day,
+              Self.scopeKey(for: heatmapSources) == scopeKey,
+              dayDetailPhase == .loading,
+              activeScan == nil,
+              !needsScan,
+              !Task.isCancelled else {
+            return false
+        }
+        return true
+    }
+
+    private func clearDayDetail() {
+        dayDetailGeneration &+= 1
+        dayDetailTask?.cancel()
+        dayDetailTask = nil
+        loadingDayDetailRequest = nil
+        dayDetail = []
+        dayDetailPhase = .idle
+        dayDetailError = nil
+        loadedDayDetailKey = nil
+    }
+
     private func clearDailyDetail() {
+        dailyGeneration &+= 1
         dailyTask?.cancel()
         dailyTask = nil
         loadingDailyRequest = nil
+        dailyTotals = []
         dailyCounts = []
         dailyPhase = .idle
+        dailyScope = nil
         dailyError = nil
         loadedDailyWindowStart = nil
+        loadedDailyScopeKey = nil
+        clearDayDetail()
+    }
+
+    private func clampSelectedHeatmapDay(now: Date = Date()) {
+        guard let selected = selectedHeatmapDay else { return }
+        let normalized = normalizedHeatmapDay(selected, now: now)
+        guard normalized != selected else { return }
+        selectedHeatmapDay = normalized
+        clearDayDetail()
+    }
+
+    private func normalizedHeatmapDay(_ date: Date, now: Date = Date()) -> Date {
+        let windowStart = UsageHeatmapWindow.startDate(now: now, calendar: calendar)
+        let today = calendar.startOfDay(for: now)
+        let day = calendar.startOfDay(for: date)
+        if day < windowStart { return windowStart }
+        if day > today { return today }
+        return day
+    }
+
+    // MARK: - Helpers
+
+    private static func scopeKey(for sources: [UsageSource]) -> String {
+        sources.map(\.rawValue).sorted().joined(separator: ",")
+    }
+
+    private static func dayDetailKey(
+        epoch: Int,
+        scopeKey: String,
+        day: Date
+    ) -> String {
+        "\(epoch)|\(scopeKey)|\(day.timeIntervalSinceReferenceDate)"
+    }
+
+    private static func requestCounts(
+        from totals: [UsageDailyTotals],
+        calendar: Calendar
+    ) -> [UsageDailyRequestCount] {
+        struct Key: Hashable {
+            let source: UsageSource
+            let day: Date
+        }
+        var counts: [Key: Int] = [:]
+        for total in totals {
+            let key = Key(source: total.source, day: calendar.startOfDay(for: total.day))
+            let (sum, overflow) = (counts[key] ?? 0).addingReportingOverflow(max(0, total.requests))
+            counts[key] = overflow ? Int.max : sum
+        }
+        return counts
+            .map { UsageDailyRequestCount(source: $0.key.source, day: $0.key.day, requests: $0.value) }
+            .sorted {
+                if $0.source.rawValue != $1.source.rawValue {
+                    return $0.source.rawValue < $1.source.rawValue
+                }
+                return $0.day < $1.day
+            }
+    }
+
+    private static func detailSort(
+        _ lhs: UsageDailyModelUsage,
+        _ rhs: UsageDailyModelUsage
+    ) -> Bool {
+        if lhs.requests != rhs.requests { return lhs.requests > rhs.requests }
+        if lhs.inputTokens != rhs.inputTokens { return lhs.inputTokens > rhs.inputTokens }
+        if lhs.outputTokens != rhs.outputTokens { return lhs.outputTokens > rhs.outputTokens }
+        if lhs.source.rawValue != rhs.source.rawValue {
+            return lhs.source.rawValue < rhs.source.rawValue
+        }
+        if lhs.provider != rhs.provider { return lhs.provider < rhs.provider }
+        return lhs.model < rhs.model
     }
 
     private func ensureStore() -> any UsageScanningStore {

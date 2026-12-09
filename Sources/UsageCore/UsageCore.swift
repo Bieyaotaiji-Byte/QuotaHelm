@@ -80,6 +80,75 @@ public struct UsageDailyRequestCount: Sendable, Equatable {
     }
 }
 
+/// Deduplicated daily totals for one source.
+///
+/// `day` is local midnight in the calendar given to the query. Requests are
+/// always known. Token counters are optional because a store that only keeps
+/// request counts (or a source that never reported a counter) must be shown as
+/// unknown rather than as a fabricated zero.
+///
+/// `cachedInputTokens` is non-nil only when every request that contributes to
+/// the row has a cached-input counter. Mixing a known partial sum with unknown
+/// rows would silently understate the day.
+public struct UsageDailyTotals: Sendable, Equatable {
+    public let source: UsageSource
+    public let day: Date
+    public let requests: Int
+    public let inputTokens: Int64?
+    public let outputTokens: Int64?
+    public let cachedInputTokens: Int64?
+
+    public init(
+        source: UsageSource,
+        day: Date,
+        requests: Int,
+        inputTokens: Int64?,
+        outputTokens: Int64?,
+        cachedInputTokens: Int64?
+    ) {
+        self.source = source
+        self.day = day
+        self.requests = requests
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cachedInputTokens = cachedInputTokens
+    }
+}
+
+/// Deduplicated per-model usage inside one explicit half-open day interval.
+///
+/// The interval is chosen by the caller (`[start, end)`), which keeps a DST day
+/// 23 or 25 hours long instead of hard-coding 86,400 seconds. Rows are grouped
+/// by source, provider, and model. `cachedInputTokens` is nil when any request
+/// in the row lacks that counter; it is never replaced with zero.
+public struct UsageDailyModelUsage: Sendable, Equatable {
+    public let source: UsageSource
+    public let provider: String
+    public let model: String
+    public let requests: Int
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let cachedInputTokens: Int64?
+
+    public init(
+        source: UsageSource,
+        provider: String,
+        model: String,
+        requests: Int,
+        inputTokens: Int64,
+        outputTokens: Int64,
+        cachedInputTokens: Int64?
+    ) {
+        self.source = source
+        self.provider = provider
+        self.model = model
+        self.requests = requests
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cachedInputTokens = cachedInputTokens
+    }
+}
+
 public enum UsageCoreError: Error, LocalizedError, Sendable {
     case cacheDirectoryUnavailable
     case locationMissing(UsageSource, URL)
@@ -87,6 +156,7 @@ public enum UsageCoreError: Error, LocalizedError, Sendable {
     case unsupportedSchema(UsageSource, URL, String)
     case unreadableSQLite(UsageSource, URL, String)
     case invalidStoredValue(String)
+    case invalidInterval
     case numericOverflow
     case partialRefresh([String])
 
@@ -104,6 +174,8 @@ public enum UsageCoreError: Error, LocalizedError, Sendable {
             return "Could not read \(source.rawValue) SQLite at \(url.path): \(reason)"
         case let .invalidStoredValue(reason):
             return "Invalid cached usage: \(reason)"
+        case .invalidInterval:
+            return "Usage interval must be finite and end after it starts."
         case .numericOverflow:
             return "Usage totals exceeded the supported 64-bit or floating-point range."
         case let .partialRefresh(messages):
@@ -168,6 +240,38 @@ public actor UsageStore {
         calendar: Calendar
     ) async throws -> [UsageDailyRequestCount]? {
         try openCache().dailyRequestCounts(source: source, since: since, calendar: calendar)
+    }
+
+    /// Daily deduplicated totals over an explicit half-open interval
+    /// `[start, end)`. It reads only the local usage cache, never the original
+    /// logs, so selecting or refreshing a heatmap day cannot re-import a file.
+    ///
+    /// `UsageStore` always supports this query; the optional return exists so a
+    /// narrow test double can report that it has no daily detail at all.
+    public func dailyTotals(
+        sources: [UsageSource],
+        start: Date,
+        end: Date,
+        calendar: Calendar
+    ) async throws -> [UsageDailyTotals]? {
+        try openCache().dailyTotals(
+            sources: sources,
+            start: start,
+            end: end,
+            calendar: calendar
+        )
+    }
+
+    /// Per source/provider/model usage inside `[start, end)`, deduplicated with
+    /// the same request identity rules as `summaries(since:)`. When the day
+    /// belongs to a heatmap, use the heatmap's start to pick the same winners.
+    public func dailyModelUsage(
+        sources: [UsageSource],
+        start: Date,
+        end: Date,
+        historyStart: Date? = nil
+    ) async throws -> [UsageDailyModelUsage]? {
+        try openCache().dailyModelUsage(sources: sources, start: start, end: end, historyStart: historyStart)
     }
 
     private func openCache() throws -> UsageCache {

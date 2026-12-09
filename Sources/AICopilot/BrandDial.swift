@@ -186,7 +186,8 @@ struct BrandQuotaDigest {
     ) -> Bool {
         guard let fetchedAt = state.fetchedAt else { return false }
         guard !state.windows.isEmpty else { return false }
-        return now.timeIntervalSince(fetchedAt) < settings.refreshInterval
+        let age = now.timeIntervalSince(fetchedAt)
+        return age >= 0 && age < settings.refreshInterval
     }
 
     /// Offline snapshots are fixed local records: they are shown, but they are
@@ -238,12 +239,16 @@ struct BrandQuotaDigest {
                     }
                 }
 
-                let percents = state.windows.compactMap(\.remainingPercent)
+                let percents = state.windows.compactMap(\.remainingPercent).filter {
+                    $0.isFinite && (0...100).contains($0)
+                }
                 if let worst = percents.min(), let fetchedAt = state.fetchedAt {
                     if updatedAt.map({ fetchedAt > $0 }) ?? true { updatedAt = fetchedAt }
                     cached = min(cached ?? worst, worst)
-                    if !isSnapshot(target), isFresh(state, settings: settings, now: now) {
-                        live = min(live ?? worst, worst)
+                    if !isSnapshot(target), isFresh(state, settings: settings, now: now),
+                       let liveWorst = state.windows.filter({ $0.resetsAt.map { $0 > now } ?? true })
+                        .compactMap(\.remainingPercent).filter({ $0.isFinite && (0...100).contains($0) }).min() {
+                        live = min(live ?? liveWorst, liveWorst)
                         liveAccounts += 1
                     }
                 }
@@ -314,6 +319,63 @@ enum BrandMenuBarPercent {
     /// changes width, and the system font keeps the tint correct in both
     /// appearances without a hard-coded colour.
     static let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+}
+
+/// A user-selected menu-bar window keeps its account identity even when its
+/// live reading disappears temporarily.
+struct QuotaFocusMenuBarReading {
+    let title: String
+    let percent: Double?
+    let expiresAt: Date?
+    let isRefreshing: Bool
+
+    var text: String { BrandMenuBarPercent.text(percent) }
+
+    var state: BrandMenuBarState {
+        if let percent, percent < BrandThreshold.low { return .low }
+        if isRefreshing { return .refreshing }
+        return percent == nil ? .stale : .normal
+    }
+
+    var toolTip: String {
+        if percent != nil { return "QuotaHelm · 关注 \(title) · 剩余 \(text)" }
+        if isRefreshing { return "QuotaHelm · 正在刷新关注窗口 · \(title)" }
+        return "QuotaHelm · 关注 \(title) · 暂无实时额度"
+    }
+
+    @MainActor
+    static func make(quota: QuotaEngine, settings: AppSettings, now: Date) -> Self? {
+        guard let focus = settings.quotaFocus else { return nil }
+        guard let target = quota.targets.first(where: {
+            $0.id == focus.targetID && $0.fingerprint == focus.fingerprint && !$0.isSnapshot
+        }) else {
+            return Self(title: "窗口已不可用", percent: nil, expiresAt: nil, isRefreshing: false)
+        }
+        let account = target.profileName.trimmedWhitespace
+        let accountTitle = account.isEmpty ? target.sourceTitle : account
+        let state = quota.state(for: target)
+        let windows = state.windows.filter(focus.matches)
+        guard let window = windows.count == 1 ? windows.first : nil else {
+            return Self(title: accountTitle, percent: nil, expiresAt: nil, isRefreshing: state.phase == .loading)
+        }
+        let title = "\(accountTitle) · \(QuotaLabel.parse(window.label).displayName)"
+        if case .failed = state.phase {
+            return Self(title: title, percent: nil, expiresAt: nil, isRefreshing: false)
+        }
+        guard target.isConfigured, BrandQuotaDigest.isFresh(state, settings: settings, now: now),
+              let fetchedAt = state.fetchedAt, let percent = window.remainingPercent,
+              percent.isFinite, (0...100).contains(percent) else {
+            return Self(title: title, percent: nil, expiresAt: nil, isRefreshing: state.phase == .loading)
+        }
+        let freshnessDeadline = fetchedAt.addingTimeInterval(settings.refreshInterval)
+        let deadline = min(freshnessDeadline, window.resetsAt ?? freshnessDeadline)
+        return Self(
+            title: title,
+            percent: deadline > now ? percent : nil,
+            expiresAt: deadline > now ? deadline : nil,
+            isRefreshing: state.phase == .loading
+        )
+    }
 }
 
 extension BrandQuotaDigest {

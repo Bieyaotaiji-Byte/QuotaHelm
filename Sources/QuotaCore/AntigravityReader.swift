@@ -207,6 +207,11 @@ extension QuotaReader {
                     throw QuotaFailure.invalidResponse
                 }
 
+                // The provider's own bucket id is the stable window identity.
+                // Group names and display labels are presentation text and must
+                // not split one bucket's history when they are reworded.
+                let windowIdentifier = nonempty(bucket.bucket_id) ?? nonempty(bucket.id)
+
                 var remainingPercent: Double?
                 var remainingText: String?
                 if let fraction = bucket.remaining_fraction {
@@ -245,7 +250,8 @@ extension QuotaReader {
                         remainingPercent: remainingPercent,
                         remainingText: remainingText,
                         resetsAt: resetDate,
-                        resetText: resetText
+                        resetText: resetText,
+                        windowIdentifier: windowIdentifier
                     )
                 )
             }

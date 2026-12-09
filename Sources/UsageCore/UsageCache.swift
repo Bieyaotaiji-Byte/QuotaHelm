@@ -444,6 +444,176 @@ final class UsageCache {
             .sorted { $0.day < $1.day }
     }
 
+    /// Daily totals for several sources over an explicit half-open interval
+    /// `[start, end)`.
+    ///
+    /// The interval is not assumed to be one day: the heatmap asks for its
+    /// 30-local-day window in one read and the day detail asks for a single
+    /// local day. Both go through `deduplicatedRecords`, so a request imported
+    /// under multiple active roots is counted once here, exactly as in
+    /// `summaries(since:)`.
+    ///
+    /// `cachedInputTokens` is nil for a row when any contributing request has
+    /// no cached counter. Unknown counters are never turned into zero.
+    func dailyTotals(
+        sources: [UsageSource],
+        start: Date,
+        end: Date,
+        calendar: Calendar
+    ) throws -> [UsageDailyTotals] {
+        try validateInterval(start: start, end: end)
+        let allowed = Set(sources)
+        guard !allowed.isEmpty else { return [] }
+        let winners = try deduplicatedRecords(since: start)
+
+        struct DayKey: Hashable {
+            let source: UsageSource
+            let day: Date
+        }
+        struct Aggregate {
+            var requests = 0
+            var input: Int64 = 0
+            var output: Int64 = 0
+            var cached: Int64 = 0
+            var cachedKnown = true
+        }
+
+        var aggregates: [DayKey: Aggregate] = [:]
+        for snapshot in winners {
+            guard let source = UsageSource(rawValue: snapshot.source),
+                  allowed.contains(source),
+                  isInside(snapshot.timestamp, start: start, end: end) else {
+                continue
+            }
+            let day = calendar.startOfDay(
+                for: Date(timeIntervalSince1970: snapshot.timestamp)
+            )
+            let key = DayKey(source: source, day: day)
+            var aggregate = aggregates[key] ?? Aggregate()
+            aggregate.requests = try checkedCountAdd(aggregate.requests, 1)
+            aggregate.input = try checkedAdd(aggregate.input, snapshot.inputTokens)
+            aggregate.output = try checkedAdd(aggregate.output, snapshot.outputTokens)
+            if let cached = snapshot.cachedInputTokens {
+                if aggregate.cachedKnown {
+                    aggregate.cached = try checkedAdd(aggregate.cached, cached)
+                }
+            } else {
+                aggregate.cachedKnown = false
+            }
+            aggregates[key] = aggregate
+        }
+
+        return aggregates
+            .map { key, aggregate in
+                UsageDailyTotals(
+                    source: key.source,
+                    day: key.day,
+                    requests: aggregate.requests,
+                    inputTokens: aggregate.input,
+                    outputTokens: aggregate.output,
+                    cachedInputTokens: aggregate.cachedKnown ? aggregate.cached : nil
+                )
+            }
+            .sorted {
+                if $0.source.rawValue != $1.source.rawValue {
+                    return $0.source.rawValue < $1.source.rawValue
+                }
+                return $0.day < $1.day
+            }
+    }
+
+    /// Per source/provider/model usage over `[start, end)`, using the same
+    /// deduplicated request identity set as `dailyTotals` and `summaries`.
+    ///
+    /// The interval is supplied by the caller instead of adding a day to a
+    /// fixed 86,400-second constant, so a 23/25-hour DST day stays correct.
+    func dailyModelUsage(
+        sources: [UsageSource],
+        start: Date,
+        end: Date,
+        historyStart: Date? = nil
+    ) throws -> [UsageDailyModelUsage] {
+        try validateInterval(start: start, end: end)
+        let historyStart = historyStart ?? start
+        guard historyStart <= start else { throw UsageCoreError.invalidInterval }
+        try validateInterval(start: historyStart, end: end)
+        let allowed = Set(sources)
+        guard !allowed.isEmpty else { return [] }
+        let winners = try deduplicatedRecords(since: historyStart)
+
+        struct ModelKey: Hashable {
+            let source: UsageSource
+            let provider: String
+            let model: String
+        }
+        struct Aggregate {
+            var requests = 0
+            var input: Int64 = 0
+            var output: Int64 = 0
+            var cached: Int64 = 0
+            var cachedKnown = true
+        }
+
+        var aggregates: [ModelKey: Aggregate] = [:]
+        for snapshot in winners {
+            guard let source = UsageSource(rawValue: snapshot.source),
+                  allowed.contains(source),
+                  isInside(snapshot.timestamp, start: start, end: end) else {
+                continue
+            }
+            let key = ModelKey(
+                source: source,
+                provider: snapshot.provider,
+                model: snapshot.model
+            )
+            var aggregate = aggregates[key] ?? Aggregate()
+            aggregate.requests = try checkedCountAdd(aggregate.requests, 1)
+            aggregate.input = try checkedAdd(aggregate.input, snapshot.inputTokens)
+            aggregate.output = try checkedAdd(aggregate.output, snapshot.outputTokens)
+            if let cached = snapshot.cachedInputTokens {
+                if aggregate.cachedKnown {
+                    aggregate.cached = try checkedAdd(aggregate.cached, cached)
+                }
+            } else {
+                aggregate.cachedKnown = false
+            }
+            aggregates[key] = aggregate
+        }
+
+        return aggregates
+            .map { key, aggregate in
+                UsageDailyModelUsage(
+                    source: key.source,
+                    provider: key.provider,
+                    model: key.model,
+                    requests: aggregate.requests,
+                    inputTokens: aggregate.input,
+                    outputTokens: aggregate.output,
+                    cachedInputTokens: aggregate.cachedKnown ? aggregate.cached : nil
+                )
+            }
+            .sorted {
+                if $0.source.rawValue != $1.source.rawValue {
+                    return $0.source.rawValue < $1.source.rawValue
+                }
+                if $0.provider != $1.provider { return $0.provider < $1.provider }
+                return $0.model < $1.model
+            }
+    }
+
+    private func validateInterval(start: Date, end: Date) throws {
+        guard start.timeIntervalSince1970.isFinite,
+              end.timeIntervalSince1970.isFinite,
+              end > start else {
+            throw UsageCoreError.invalidInterval
+        }
+    }
+
+    private func isInside(_ timestamp: Double, start: Date, end: Date) -> Bool {
+        timestamp >= start.timeIntervalSince1970
+            && timestamp < end.timeIntervalSince1970
+    }
+
     /// One row per request identity, shared across DSH's two client names.
     /// Shared by summaries and the daily heatmap so both views agree on which
     /// imported record is real.

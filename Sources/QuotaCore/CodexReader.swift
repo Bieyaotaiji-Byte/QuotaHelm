@@ -332,11 +332,25 @@ private final class CodexAppServerSession: @unchecked Sendable {
             }
             var added = false
             if let primary = entry.snapshot.primary {
-                windows.append(try Self.makeWindow(pool: pool, slot: "Primary", window: primary))
+                windows.append(
+                    try Self.makeWindow(
+                        pool: pool,
+                        identifier: identifier,
+                        slot: "Primary",
+                        window: primary
+                    )
+                )
                 added = true
             }
             if let secondary = entry.snapshot.secondary {
-                windows.append(try Self.makeWindow(pool: pool, slot: "Secondary", window: secondary))
+                windows.append(
+                    try Self.makeWindow(
+                        pool: pool,
+                        identifier: identifier,
+                        slot: "Secondary",
+                        window: secondary
+                    )
+                )
                 added = true
             }
             guard added else {
@@ -435,6 +449,7 @@ private final class CodexAppServerSession: @unchecked Sendable {
 
     private static func makeWindow(
         pool: String,
+        identifier: String?,
         slot: String,
         window: CodexRateLimitWindow
     ) throws -> QuotaWindow {
@@ -462,7 +477,9 @@ private final class CodexAppServerSession: @unchecked Sendable {
             remainingPercent: remaining,
             remainingText: nil,
             resetsAt: resetDate,
-            resetText: resetText
+            resetText: resetText,
+            windowDurationMinutes: duration,
+            windowIdentifier: identifier.map { "\($0)/\(slot)" }
         )
     }
 

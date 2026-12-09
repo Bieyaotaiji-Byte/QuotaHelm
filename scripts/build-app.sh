@@ -14,8 +14,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="QuotaHelm"
 EXECUTABLE_NAME="AICopilot"
 BUNDLE_ID="com.aicopilot.menubar"
-VERSION="0.1.1"
-BUILD_NUMBER="2"
+VERSION="0.2.0"
+BUILD_NUMBER="3"
 DIST="$ROOT/dist"
 STAGE="$DIST/.staging"
 APP="$DIST/$APP_NAME.app"
@@ -64,6 +64,7 @@ build_direct() {
     note "Compiling QuotaCore (release)…"
     collect_sources "$ROOT/Sources/QuotaCore"
     xcrun swiftc -O -swift-version 5 -target "$target" -sdk "$sdk" \
+        -module-cache-path "$DIRECT_DIR" \
         -module-name QuotaCore \
         -emit-module -emit-module-path "$DIRECT_DIR/QuotaCore.swiftmodule" \
         -emit-library -static -o "$DIRECT_DIR/libQuotaCore.a" \
@@ -72,6 +73,7 @@ build_direct() {
     note "Compiling UsageCore (release)…"
     collect_sources "$ROOT/Sources/UsageCore"
     xcrun swiftc -O -swift-version 5 -target "$target" -sdk "$sdk" \
+        -module-cache-path "$DIRECT_DIR" \
         -module-name UsageCore -I "$DIRECT_DIR" -lsqlite3 \
         -emit-module -emit-module-path "$DIRECT_DIR/UsageCore.swiftmodule" \
         -emit-library -static -o "$DIRECT_DIR/libUsageCore.a" \
@@ -80,6 +82,7 @@ build_direct() {
     note "Compiling AICopilot (release)…"
     collect_sources "$ROOT/Sources/AICopilot"
     xcrun swiftc -O -swift-version 5 -target "$target" -sdk "$sdk" \
+        -module-cache-path "$DIRECT_DIR" \
         -module-name AICopilot -I "$DIRECT_DIR" \
         -emit-executable -o "$DIRECT_DIR/$EXECUTABLE_NAME" \
         "${SOURCES[@]}" \

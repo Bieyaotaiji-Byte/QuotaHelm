@@ -291,11 +291,15 @@ extension QuotaReader {
     }
 
     private static func mapOpenCodeUsage(_ usage: OpenCodeUsage) throws -> [QuotaWindow] {
-        try [
-            ("Rolling (5-hour)", usage.rolling),
-            ("Weekly", usage.weekly),
-            ("Monthly", usage.monthly)
-        ].map { label, meter in
+        let meters: [(identifier: String, label: String, duration: Int?, meter: OpenCodeMeter)] = [
+            ("rolling", "Rolling (5-hour)", 300, usage.rolling),
+            ("weekly", "Weekly", 10_080, usage.weekly),
+            // "Monthly" is the API's meter name, not a promised 30-day window.
+            // Its exact duration is not exposed, so it stays unknown.
+            ("monthly", "Monthly", nil, usage.monthly)
+        ]
+        return try meters.map { item in
+            let meter = item.meter
             guard meter.status == "ok" || meter.status == "rate-limited",
                   meter.status != "rate-limited" || meter.percent == 100,
                   let remaining = QuotaSupport.validatePercentUsed(Double(meter.percent)),
@@ -303,11 +307,13 @@ extension QuotaReader {
                 throw QuotaFailure.invalidResponse
             }
             return QuotaWindow(
-                label: label,
+                label: item.label,
                 remainingPercent: remaining,
                 remainingText: nil,
                 resetsAt: reset,
-                resetText: meter.resetsAt
+                resetText: meter.resetsAt,
+                windowDurationMinutes: item.duration,
+                windowIdentifier: item.identifier
             )
         }
     }

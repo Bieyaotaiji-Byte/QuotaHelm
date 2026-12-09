@@ -142,6 +142,7 @@ final class QuotaEngine: ObservableObject {
     }
 
     private let cache: QuotaCacheStore
+    private let historyStore: QuotaHistoryStore
     private let fetcher: QuotaFetcher
     /// Reads a secret only at request time. `AppModel` replaces the default with
     /// a closure that knows about Keychain- and file-backed accounts; tests inject
@@ -160,10 +161,13 @@ final class QuotaEngine: ObservableObject {
 
     init(
         cache: QuotaCacheStore? = nil,
+        history: QuotaHistoryStore? = nil,
         fetcher: QuotaFetcher = .live,
         openCodeKey: @escaping (OpenCodeGoAccount) -> OpenCodeKeyLookup = { _ in .notSaved }
     ) {
-        self.cache = cache ?? QuotaCacheStore()
+        let resolvedCache = cache ?? QuotaCacheStore()
+        self.cache = resolvedCache
+        self.historyStore = history ?? QuotaHistoryStore(url: resolvedCache.historyURL)
         self.fetcher = fetcher
         self.readOpenCodeKey = openCodeKey
     }
@@ -202,6 +206,7 @@ final class QuotaEngine: ObservableObject {
         for key in Set(next.keys).subtracting(newKeys) {
             next.removeValue(forKey: key)
             cache.remove(for: key)
+            historyStore.remove(for: key)
             affected.insert(key)
         }
         // Also prune cache-only orphans (for example, an account removed while
@@ -209,6 +214,7 @@ final class QuotaEngine: ObservableObject {
         // linger in the persisted file.
         for key in Set(cache.entries.keys).subtracting(newKeys) {
             cache.remove(for: key)
+            historyStore.remove(for: key)
             affected.insert(key)
         }
 
@@ -248,6 +254,7 @@ final class QuotaEngine: ObservableObject {
                         next.removeValue(forKey: target.cacheKey)
                         if !(old.configurationIsUnknown || target.configurationIsUnknown) {
                             cache.remove(for: target.cacheKey)
+                            historyStore.remove(for: target.cacheKey)
                         }
                     }
                 } else {
@@ -258,6 +265,7 @@ final class QuotaEngine: ObservableObject {
                     next.removeValue(forKey: target.cacheKey)
                     if !(old.configurationIsUnknown || target.configurationIsUnknown) {
                         cache.remove(for: target.cacheKey)
+                        historyStore.remove(for: target.cacheKey)
                     }
                 }
             } else if let existing = next[target.cacheKey],
@@ -266,6 +274,7 @@ final class QuotaEngine: ObservableObject {
                 affected.insert(target.cacheKey)
                 next.removeValue(forKey: target.cacheKey)
                 cache.remove(for: target.cacheKey)
+                historyStore.remove(for: target.cacheKey)
             } else if let existing = next[target.cacheKey],
                       existing.fingerprint == target.fingerprint,
                       target.isConfigured {
@@ -276,6 +285,7 @@ final class QuotaEngine: ObservableObject {
                 next.removeValue(forKey: target.cacheKey)
                 if !target.configurationIsUnknown {
                     cache.remove(for: target.cacheKey)
+                    historyStore.remove(for: target.cacheKey)
                 }
                 continue
             }
@@ -294,6 +304,15 @@ final class QuotaEngine: ObservableObject {
 
         targets = rebuilt
         states = next
+        historyStore.retainOnly(cacheKeys: newKeys)
+
+        // A restart has no `previous` target to compare with. Prune history for
+        // identities that are already definitively different, while leaving an
+        // unverified configuration (for example an inspected-later key) alone.
+        for target in rebuilt
+        where target.isConfigured && !target.isSnapshot && !target.configurationIsUnknown {
+            historyStore.discard(for: target.cacheKey, unlessIdentity: target.fingerprint)
+        }
 
         guard !affected.isEmpty else { return }
         for key in affected {
@@ -320,6 +339,24 @@ final class QuotaEngine: ObservableObject {
 
     func state(for target: QuotaTarget) -> QuotaTargetState {
         states[target.cacheKey] ?? QuotaTargetState(fingerprint: target.fingerprint)
+    }
+
+    /// Observations recorded by successful live reads of this exact target
+    /// identity. It never fetches, never reads the quota cache, and never
+    /// includes offline snapshots or another account's points.
+    func history(for target: QuotaTarget, windowKey: String) -> QuotaHistorySeries {
+        guard target.isConfigured,
+              !target.isSnapshot,
+              !windowKey.isEmpty,
+              isTargetCurrent(target),
+              state(for: target).windows.contains(where: { $0.historyKey == windowKey }) else {
+            return .empty
+        }
+        return historyStore.series(
+            for: target.cacheKey,
+            identity: target.fingerprint,
+            windowKey: windowKey
+        )
     }
 
     func status(for target: QuotaTarget, now: Date = Date()) -> QuotaCardStatus {
@@ -380,8 +417,10 @@ final class QuotaEngine: ObservableObject {
         for key in keys {
             cache.remove(for: key)
             states.removeValue(forKey: key)
+            historyStore.remove(for: key)
             bumpRevision(for: key)
         }
+        historyStore.removeAll(cacheKeysWithPrefix: "opencodego")
         queue.removeAll { keys.contains($0.cacheKey) }
         cancelActiveIfFullyInvalidated(keys)
     }
@@ -392,6 +431,7 @@ final class QuotaEngine: ObservableObject {
         let key = Self.openCodeCacheKey(accountID)
         cache.remove(for: key)
         states.removeValue(forKey: key)
+        historyStore.remove(for: key)
         bumpRevision(for: key)
         queue.removeAll { $0.cacheKey == key }
         cancelActiveIfFullyInvalidated([key])
@@ -399,6 +439,7 @@ final class QuotaEngine: ObservableObject {
 
     func clearAllCache() {
         cache.removeAll()
+        historyStore.removeAll()
         states.removeAll()
         globalRevision &+= 1
         queue.removeAll()
@@ -571,6 +612,12 @@ final class QuotaEngine: ObservableObject {
                     resetCredits: snapshot.resetCredits
                 ),
                 for: target.cacheKey
+            )
+            historyStore.record(
+                windows: snapshot.windows,
+                for: target.cacheKey,
+                identity: target.fingerprint,
+                at: now
             )
         } catch is CancellationError {
             guard isJobCurrent(job) else { return }

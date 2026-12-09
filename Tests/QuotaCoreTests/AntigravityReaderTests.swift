@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import QuotaCore
@@ -114,7 +115,7 @@ final class AntigravityReaderTests: XCTestCase {
 
     func testUsageTimeoutIsUnavailableAndReclaimsProcess() async throws {
         let temp = try TemporaryDirectory()
-        let reclaimed = temp.url.appendingPathComponent("reclaimed.txt")
+        let pidFile = temp.url.appendingPathComponent("usage.pid")
         let executable = try makeExecutable(
             in: temp.url,
             script: """
@@ -123,18 +124,25 @@ final class AntigravityReaderTests: XCTestCase {
               printf '%s\\n' '1.5.25'
               exit 0
             fi
-            reclaimed_path=\(shellQuoted(reclaimed.path))
-            trap 'printf reclaimed > "$reclaimed_path"; exit 0' TERM
+            printf '%s\\n' "$$" > \(shellQuoted(pidFile.path))
+            trap 'exit 0' TERM
             while :; do :; done
             """
         )
 
         let started = Date()
         await assertQuotaFailure(.unavailable) {
-            _ = try await QuotaReader.antigravity(executable: executable, timeout: 0.3)
+            _ = try await QuotaReader.antigravity(executable: executable, timeout: 0.8)
         }
         XCTAssertLessThan(Date().timeIntervalSince(started), 3)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: reclaimed.path))
+        let pidText = try String(contentsOf: pidFile, encoding: .utf8)
+        let pid = try XCTUnwrap(pid_t(pidText.trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertGreaterThan(pid, 1)
+        guard pid > 1 else { return }
+        let alive = Darwin.kill(pid, 0)
+        let error = errno
+        XCTAssertEqual(alive, -1)
+        XCTAssertEqual(error, ESRCH)
     }
 
     func testEmptyGroupsFailClosed() async throws {
