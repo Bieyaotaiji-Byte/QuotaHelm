@@ -42,13 +42,26 @@ public struct CodexResetCredit: Codable, Equatable, Sendable {
 }
 
 /// One structured Codex quota read: the existing quota windows plus the
-/// optional reset-credit summary from the same official request.
+/// optional reset-credit summary and subscription tier from the same official
+/// requests.
 public struct CodexQuotaSnapshot: Sendable {
     public let windows: [QuotaWindow]
     public let resetCredits: CodexResetCredits?
 
-    public init(windows: [QuotaWindow], resetCredits: CodexResetCredits?) {
+    /// The subscription tier reported by the official app-server.
+    ///
+    /// `nil` means the tier was missing, null, an unrecognized newer value, or
+    /// malformed. Quota windows remain valid in every one of those cases; the
+    /// UI must not invent a tier from percentages or another quota bucket.
+    public let plan: CodexPlan?
+
+    public init(
+        windows: [QuotaWindow],
+        resetCredits: CodexResetCredits?,
+        plan: CodexPlan? = nil
+    ) {
         self.windows = windows
         self.resetCredits = resetCredits
+        self.plan = plan
     }
 }

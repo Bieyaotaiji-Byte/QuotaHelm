@@ -69,9 +69,6 @@ struct UsageOverviewAggregate {
             || summary.model.localizedCaseInsensitiveContains("deepseek")
     }
 
-    /// Known counters are non-negative. Clamping at Int64.max keeps a corrupt
-    /// or synthetic extreme from trapping the popover; the view states that the
-    /// total saturated instead of pretending the clamped number is exact.
     private static func add(_ value: Int64, into total: inout Int64) -> Bool {
         let (sum, overflow) = total.addingReportingOverflow(value)
         if overflow {
@@ -92,10 +89,6 @@ struct UsagePanelView: View {
         ScrollView(.vertical, showsIndicators: false) {
             UsagePanelBody(usage: usage, model: model, isVisible: visibility.isVisible)
         }
-        // The popover view exists even while closed, so a real visible pass is
-        // required before asking AppModel to synchronize. Changing tabs or
-        // closing the popover changes the id (or removes the view), which
-        // cancels the awaiting task.
         .task(id: visibility.isVisible) {
             guard visibility.isVisible else { return }
             await model.synchronizeUsageWhileVisible()
@@ -103,15 +96,20 @@ struct UsagePanelView: View {
     }
 }
 
-// Split from the scroll host so the offscreen QA renderer can lay out the real
-// usage content without a window server. Production always wraps it.
+// MARK: - Frameless Usage Canvas Body
 
 struct UsagePanelBody: View {
     @ObservedObject var usage: UsageEngine
     @ObservedObject var model: AppModel
-    /// The popover view exists while closed; the heatmap only animates a real
-    /// data replacement when it is actually on screen.
     let isVisible: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.brandReduceMotion) private var motionOverride
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.panelReduceTransparency) private var transparencyOverride
+    @Namespace private var scopeNamespace
+    @Namespace private var rangeNamespace
 
     @State private var isAutoConfiguring = false
     @State private var autoConfigMessage: String?
@@ -120,11 +118,18 @@ struct UsagePanelBody: View {
     @State private var showsModelDetail: Bool
     @State private var showsDeepSeekOnly = false
     @State private var showsDeepSeekOverview = false
+    @State private var showsOpenCodeGoUsage = false
     @State private var showsOpenCodeReport = false
     @State private var heatmapMetric: UsageHeatmapMetric = .requests
 
-    /// `startsWithOverview` and `startsWithModelDetail` exist for offscreen QA
-    /// snapshots. Production uses the defaults: overview first, models closed.
+    private var reduceMotion: Bool {
+        motionOverride ?? systemReduceMotion
+    }
+
+    private var reduceTransparency: Bool {
+        transparencyOverride ?? systemReduceTransparency
+    }
+
     init(
         usage: UsageEngine,
         model: AppModel,
@@ -140,56 +145,48 @@ struct UsagePanelBody: View {
     }
 
     var body: some View {
-        LazyVStack(spacing: 10) {
+        LazyVStack(spacing: 12) {
             if !usage.hasEnabledSources {
                 setupHint
+                    .padding(.top, 4)
             } else if eligibleSources.isEmpty {
                 unavailableHint
+                    .padding(.top, 4)
             } else {
-                controls
+                topDeck
 
-                if hasAvailabilityNotes {
-                    availabilityNotice
-                }
-                if let scanError = usage.scanError {
-                    PanelNotice(kind: .error, title: "扫描失败", detail: scanError)
-                }
-                if let queryError = usage.queryError {
-                    PanelNotice(kind: .error, title: "读取失败", detail: queryError)
-                }
-                if !usage.failures.isEmpty {
-                    partialNotice
+                if heatmapState != nil && (isShowingOverview ? overview.hasRows : !usage.visibleSummaries.isEmpty) {
+                    heatmapSection
+                        .padding(.horizontal, 14)
                 }
 
-                if isShowingOverview {
-                    overviewContent
-                } else {
-                    sourceContent
+                if isShowingOverview ? overview.hasRows : !usage.visibleSummaries.isEmpty {
+                    breakdownSurface(includeModelDetail: true, isOverview: isShowingOverview)
                 }
 
                 PanelFootnote(
-                    text: "只读取已启用或手动发现后启用的本地路径；不后台扫描默认目录。",
+                    text: "只读已启用的本地路径，不后台扫描默认目录。",
                     help: "用量只从设置中明确启用的本地目录或数据库读取；自动配置也必须由你点按后才运行，不上传、不后台扫描默认目录。"
                 )
+                .padding(.horizontal, 14)
             }
 
             if model.settingsStore.settings.openCodeGoAccounts.contains(where: \.enabled) {
-                PanelSurface {
+                VStack(spacing: 0) {
+                    PanelDivider(leadingInset: 14, trailingInset: 14, opacity: 0.7)
                     DisclosureGroup("OpenCode 工作区用量", isExpanded: $showsOpenCodeReport) {
                         if showsOpenCodeReport {
                             OpenCodeWorkspaceUsageView(model: model)
                         }
                     }
-                    .font(.system(size: 10, weight: .medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
                 }
             }
             zenLink
         }
-        .padding(.horizontal, 11)
-        .padding(.top, 9)
-        .padding(.bottom, 10)
+        .padding(.bottom, 12)
         .onAppear {
             syncHeatmapScope()
         }
@@ -209,10 +206,6 @@ struct UsagePanelBody: View {
         }
     }
 
-    /// Keeps the engine's heatmap scope aligned with what is actually on
-    /// screen. The engine stays the single owner of the async daily queries,
-    /// so a fast overview/source switch cannot leave the other scope's rows
-    /// painted under the new heading.
     private func syncHeatmapScope() {
         let scope: UsageHeatmapScope = isShowingOverview
             ? .overview
@@ -238,6 +231,15 @@ struct UsagePanelBody: View {
         UsageOverviewAggregate.make(from: usage.summaries)
     }
 
+    private var overviewSummaries: [UsageSummary] {
+        usage.summaries
+            .filter { UsageOverviewAggregate.includedSources.contains($0.source) }
+            .sorted { lhs, rhs in
+                if lhs.requests != rhs.requests { return lhs.requests > rhs.requests }
+                return lhs.inputTokens > rhs.inputTokens
+            }
+    }
+
     private var deepSeekSummaries: [UsageSummary] {
         usage.summaries.filter {
             UsageOverviewAggregate.includedSources.contains($0.source) && UsageOverviewAggregate.isDeepSeek($0)
@@ -249,114 +251,208 @@ struct UsagePanelBody: View {
         return overviewSources.filter { !present.contains($0) }
     }
 
+    private var openCodeGoSummaries: [UsageSummary] {
+        usage.summaries.filter {
+            UsageOverviewAggregate.includedSources.contains($0.source)
+                && $0.provider.lowercased().replacingOccurrences(of: "_", with: "-") == "opencode-go"
+        }
+    }
+
     private func selectOverview() {
-        // Retarget the engine before the page state changes so a frame can
-        // never paint source rows under the overview heading (or the reverse).
         usage.setHeatmapScope(.overview)
-        showsOverview = true
-        showsModelDetail = false
+        if reduceMotion {
+            showsOverview = true
+            showsModelDetail = false
+        } else {
+            withAnimation(PanelMotion.snap) {
+                showsOverview = true
+                showsModelDetail = false
+            }
+        }
     }
 
     private func selectSource(_ source: UsageSource) {
         usage.setHeatmapScope(.source(source))
-        showsOverview = false
-        showsModelDetail = false
+        if reduceMotion {
+            showsOverview = false
+            showsModelDetail = false
+        } else {
+            withAnimation(PanelMotion.snap) {
+                showsOverview = false
+                showsModelDetail = false
+            }
+        }
         usage.selectSource(source)
     }
 
-    @ViewBuilder
-    private var overviewContent: some View {
-        if overview.hasRows {
-            overviewTotalsCard
-            heatmapSection
-            if !deepSeekSummaries.isEmpty {
-                deepSeekOverviewCard
-            }
-        } else if overviewSources.isEmpty {
-            PanelSurface {
-                UsageEmptyState(
-                    symbol: "square.stack.3d.up",
-                    title: "总览来源未启用",
-                    message: "在设置或通过自动配置启用本机会话来源后，这里会显示总计。",
-                    actionTitle: "打开设置",
-                    action: { model.openSettings?() }
-                )
-                .padding(11)
-            }
-        } else if usage.hasScanned, usage.queryError == nil, usage.scanError == nil {
-            heatmapSection
-            noDataHint
-        }
+    // MARK: Sculpted Asymmetric Overview Deck & States
+
+    private var deckTint: Color {
+        isShowingOverview ? PanelPalette.accent : tint(for: usage.activeSource)
     }
 
-    private var deepSeekOverviewCard: some View {
-        let summaries = deepSeekSummaries
-        let aggregate = UsageOverviewAggregate.make(from: summaries)
-        return PanelSurface {
-            DisclosureGroup(isExpanded: $showsDeepSeekOverview) {
-                if showsDeepSeekOverview {
-                    totalsGrid(aggregate, modelCaption: nil)
-                        .padding(.vertical, 5)
-                    ForEach(Array(summaries.enumerated()), id: \.offset) { _, summary in
-                        PanelDivider()
-                        Text(summary.source.title)
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.top, 5)
-                        UsageModelRow(summary: summary)
+    private var topDeck: some View {
+        ZStack(alignment: .topLeading) {
+            usageOrbitalBackdrop(tint: deckTint)
+
+            VStack(alignment: .leading, spacing: 11) {
+                controls
+
+                if hasAvailabilityNotes || usage.scanError != nil || usage.queryError != nil || !usage.failures.isEmpty {
+                    noticeStack
+                }
+
+                if isShowingOverview {
+                    if overview.hasRows {
+                        overviewPlate
+                    } else if overviewSources.isEmpty {
+                        UsageEmptyState(
+                            symbol: "square.stack.3d.up",
+                            title: "总览来源未启用",
+                            message: "在设置或通过自动配置启用本机会话来源后，这里会显示总计。",
+                            actionTitle: "打开设置",
+                            action: { model.openSettings?() }
+                        )
+                    } else if usage.hasScanned, usage.queryError == nil, usage.scanError == nil {
+                        emptyPlate
+                    }
+                } else {
+                    if !usage.visibleSummaries.isEmpty {
+                        sourcePlate
+                    } else if usage.hasScanned, usage.queryError == nil, usage.scanError == nil {
+                        emptyPlate
                     }
                 }
-            } label: {
-                HStack {
-                    Text("DeepSeek 用量").font(.system(size: 10, weight: .semibold))
-                    Spacer()
-                    Text("\(Display.compactCount(Int64(aggregate.requests))) 次")
-                        .font(.system(size: 10, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
             }
-            .help("DeepSeek 模型在各本机来源的用量，已计入总览。")
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 14)
+            .padding(.top, 9)
+            .padding(.bottom, 18)
         }
     }
 
-    @ViewBuilder
-    private var sourceContent: some View {
-        if !usage.visibleSummaries.isEmpty {
-            sourceTotalsCard
+    private func usageOrbitalBackdrop(tint: Color) -> some View {
+        let horizon = OrbitalHorizonFieldShape(leftRiseRatio: 0.96, rightRiseRatio: 0.89)
+        return ZStack {
+            if reduceTransparency {
+                horizon.fill(tint.opacity(colorScheme == .dark ? 0.095 : 0.045))
+            } else {
+                horizon.fill(
+                    RadialGradient(
+                        colors: [
+                            tint.opacity(colorScheme == .dark ? 0.14 : 0.088),
+                            tint.opacity(colorScheme == .dark ? 0.04 : 0.022),
+                            Color.clear
+                        ],
+                        center: UnitPoint(x: 0.18, y: 0.42),
+                        startRadius: 10,
+                        endRadius: 260
+                    )
+                )
+            }
         }
-        heatmapSection
-        if !usage.visibleSummaries.isEmpty {
-            modelDetailCard
-        } else if usage.hasScanned, usage.queryError == nil, usage.scanError == nil {
-            noDataHint
+        .overlay(alignment: .bottom) {
+            GeometryReader { proxy in
+                let rect = proxy.frame(in: .local)
+                Path { path in
+                    let leftY = rect.height * 0.96
+                    let rightY = rect.height * 0.89
+                    path.move(to: CGPoint(x: 0, y: leftY))
+                    path.addCurve(
+                        to: CGPoint(x: rect.width, y: rightY),
+                        control1: CGPoint(x: rect.width * 0.30, y: leftY + rect.height * 0.045),
+                        control2: CGPoint(x: rect.width * 0.68, y: rect.height * 1.005)
+                    )
+                }
+                .stroke(PanelPalette.hairlineSoft, lineWidth: 0.65)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var overviewPlate: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            totalsSection(
+                title: "用量总览",
+                aggregate: overview,
+                coverage: overviewCoverage
+            )
+
+            if overviewSourceShares.count >= 2 {
+                sourceShareBar(shares: overviewSourceShares)
+                    .padding(.top, 2)
+            }
         }
     }
 
-    // MARK: Empty states
+    private var sourcePlate: some View {
+        let aggregate = UsageOverviewAggregate.make(
+            from: usage.visibleSummaries,
+            sources: [usage.activeSource]
+        )
+        return totalsSection(
+            title: usage.activeSource.title,
+            aggregate: aggregate,
+            coverage: nil
+        )
+    }
+
+    private var emptyPlate: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if heatmapState != nil {
+                heatmapSection
+                PanelDivider(opacity: 0.65)
+            }
+            noDataNote
+        }
+    }
+
+    private var noDataNote: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "tray")
+                .font(.system(size: 13))
+                .foregroundStyle(PanelPalette.accent)
+                .frame(width: 18)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("没有用量记录")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("已读取所选来源，但\(usage.selectedRange.caption)没有匹配记录。可切换时间范围或来源。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: Empty setup states
 
     private var setupHint: some View {
-        PanelSurface {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top, spacing: 9) {
+        ZStack(alignment: .topLeading) {
+            usageOrbitalBackdrop(tint: PanelPalette.accent)
+
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .top, spacing: 12) {
                     ZStack {
                         Circle()
+                            .strokeBorder(PanelPalette.accent.opacity(0.24), lineWidth: 1)
+                            .frame(width: 40, height: 40)
+                        Circle()
                             .fill(PanelPalette.accent.opacity(0.09))
+                            .frame(width: 34, height: 34)
                         Image(systemName: "folder.badge.gearshape")
-                            .font(.system(size: 13, weight: .regular))
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(PanelPalette.accent)
                     }
-                    .frame(width: 30, height: 30)
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("尚未启用用量来源")
-                            .font(.system(size: 11.5, weight: .semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                         Text("自动配置只读扫描常见的本地用量目录，命中后才写入设置；也可在设置中手动指定日志或数据库路径。")
-                            .font(.system(size: 9.5))
+                            .font(.system(size: 10))
                             .foregroundStyle(.secondary)
+                            .lineSpacing(1.5)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -370,27 +466,30 @@ struct UsagePanelBody: View {
 
                 autoConfigStatus
             }
-            .padding(11)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 14)
         }
     }
 
     private var unavailableHint: some View {
-        PanelSurface {
-            VStack(alignment: .leading, spacing: 7) {
+        ZStack(alignment: .topLeading) {
+            usageOrbitalBackdrop(tint: PanelPalette.warning)
+
+            VStack(alignment: .leading, spacing: 9) {
                 Text(usage.configuredSources.isEmpty ? "来源不可用" : "没有可展示的用量来源")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
 
                 ForEach(UsageSource.configurableUsageSources, id: \.rawValue) { source in
                     if let note = usage.availabilityNotes[source] {
-                        HStack(alignment: .top, spacing: 5) {
+                        HStack(alignment: .top, spacing: 6) {
                             Circle()
-                                .fill(tint(for: source).opacity(0.6))
-                                .frame(width: 4, height: 4)
+                                .fill(tint(for: source).opacity(0.75))
+                                .frame(width: 5, height: 5)
                                 .padding(.top, 4)
                             Text(source.title)
-                                .font(.system(size: 9.5, weight: .medium))
+                                .font(.system(size: 10, weight: .semibold))
                             Text(note)
-                                .font(.system(size: 9))
+                                .font(.system(size: 9.5))
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
@@ -404,109 +503,461 @@ struct UsagePanelBody: View {
                         model.openSettings?()
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(PanelPalette.accent)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
                     .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(PanelPalette.accent.opacity(0.10))
+                        Capsule(style: .continuous)
+                            .fill(PanelPalette.selectedFill)
                     )
                 }
                 .padding(.top, 1)
             }
-            .padding(11)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 14)
         }
     }
 
-    private var noDataHint: some View {
-        PanelSurface {
-            UsageEmptyState(
-                symbol: "tray",
-                title: "没有用量记录",
-                message: "已读取所选来源，但\(usage.selectedRange.caption)没有匹配记录。可切换时间范围或来源。"
-            )
-            .padding(11)
+    // MARK: Frameless Proportional Core Totals
+
+    private func totalsSection(
+        title: String,
+        aggregate: UsageOverviewAggregate,
+        coverage: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .tracking(-0.2)
+                    .lineLimit(1)
+
+                if let coverage {
+                    Text(coverage)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityAddTraits(.isHeader)
+
+            // Tier 1: 3 Frameless Core Columns with fine vertical hairlines
+            HStack(alignment: .center, spacing: 10) {
+                primaryMetricColumn(
+                    label: "请求",
+                    value: Display.count(Int64(aggregate.requests)),
+                    unit: "次",
+                    exact: "\(Display.count(Int64(aggregate.requests))) 次"
+                )
+
+                verticalRule
+
+                primaryMetricColumn(
+                    label: "输入 tokens",
+                    value: Display.compactCount(aggregate.input),
+                    unit: nil,
+                    exact: "\(Display.count(aggregate.input)) tokens"
+                )
+
+                verticalRule
+
+                primaryMetricColumn(
+                    label: "输出 tokens",
+                    value: Display.compactCount(aggregate.output),
+                    unit: nil,
+                    exact: "\(Display.count(aggregate.output)) tokens"
+                )
+            }
+            .padding(.top, 2)
+
+            PanelDivider(opacity: 0.65)
+
+            // Tier 2: Quiet Secondary Metrics (frameless)
+            HStack(spacing: 12) {
+                secondaryMetric(
+                    "缓存 tokens",
+                    value: aggregate.cached.map { Display.compactCount($0) } ?? "—",
+                    exact: aggregate.cached.map { "\(Display.count($0)) tokens" } ?? "无明细",
+                    caption: aggregate.cached == nil ? "缺明细" : nil
+                )
+                secondaryMetric(
+                    "推理 tokens",
+                    value: aggregate.reasoning.map { Display.compactCount($0) } ?? "—",
+                    exact: aggregate.reasoning.map { "\(Display.count($0)) tokens" } ?? "无明细",
+                    caption: aggregate.reasoning == nil ? "缺明细" : nil
+                )
+                secondaryMetric(
+                    "活跃模型",
+                    value: "\(aggregate.modelCount)",
+                    exact: "\(aggregate.modelCount) 个模型",
+                    caption: nil
+                )
+            }
+
+            if aggregate.didClamp {
+                Text("合计超出 Int64 范围，已按上限饱和显示。")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(PanelPalette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var verticalRule: some View {
+        Rectangle()
+            .fill(PanelPalette.hairlineSoft)
+            .frame(width: 0.5, height: 28)
+            .accessibilityHidden(true)
+    }
+
+    private func primaryMetricColumn(
+        label: String,
+        value: String,
+        unit: String?,
+        exact: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            Text(label)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            HStack(alignment: .firstTextBaseline, spacing: 2.5) {
+                Text(value)
+                    .font(.system(size: 20.5, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .tracking(-0.4)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
+                    .contentTransition(.numericText())
+                    .animation(reduceMotion ? nil : PanelMotion.numeric, value: value)
+                if let unit {
+                    Text(unit)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("\(label)：\(exact)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(exact)
+    }
+
+    private func secondaryMetric(
+        _ label: String,
+        value: String,
+        exact: String,
+        caption: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.system(size: 8.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(value)
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .contentTransition(.numericText())
+                    .animation(reduceMotion ? nil : PanelMotion.numeric, value: value)
+                if let caption {
+                    Text(caption)
+                        .font(.system(size: 8))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("\(label)：\(exact)\(caption.map { "，\($0)" } ?? "")")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(exact + (caption.map { "，\($0)" } ?? ""))
+    }
+
+    // MARK: Source Contribution Stacked Bar
+
+    private struct SourceShare: Identifiable {
+        let source: UsageSource
+        let requests: Int
+        let fraction: Double
+
+        var id: String { source.rawValue }
+    }
+
+    private var overviewSourceShares: [SourceShare] {
+        var counts: [UsageSource: Int] = [:]
+        var total = 0
+        for summary in overviewSummaries {
+            counts[summary.source, default: 0] += max(0, summary.requests)
+            total += max(0, summary.requests)
+        }
+        guard total > 0 else { return [] }
+        return UsageSource.overviewSources.compactMap { source in
+            guard let count = counts[source], count > 0 else { return nil }
+            return SourceShare(
+                source: source,
+                requests: count,
+                fraction: Double(count) / Double(total)
+            )
+        }
+    }
+
+    private func sourceShareBar(shares: [SourceShare]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            GeometryReader { proxy in
+                let totalGap = CGFloat(max(0, shares.count - 1)) * 2
+                let usableWidth = max(1, proxy.size.width - totalGap)
+                HStack(spacing: 2) {
+                    ForEach(shares) { item in
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(tint(for: item.source))
+                            .frame(width: max(4, usableWidth * CGFloat(item.fraction)))
+                    }
+                }
+            }
+            .frame(height: 5.5)
+            .accessibilityHidden(true)
+
+            HStack(spacing: 8) {
+                ForEach(shares) { item in
+                    Button {
+                        selectSource(item.source)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(tint(for: item.source))
+                                .frame(width: 5, height: 5)
+                            Text(item.source.title)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text("\(Int((item.fraction * 100).rounded()))%")
+                                .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(.primary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("切换到 \(item.source.title) 详情（\(Display.count(Int64(item.requests))) 次请求）")
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var overviewCoverage: String? {
+        guard overview.hasRows else { return nil }
+        let included = overview.sourcesWithData.map(\.title).joined(separator: "、")
+        var parts = ["已汇总 \(included)"]
+        let activeDays = usage.dailyScope == .overview
+            ? Set(usage.dailyTotals.filter { $0.requests > 0 }.map(\.source)) : []
+        let outsideRange = missingOverviewSources.filter { activeDays.contains($0) }.map(\.title)
+        let missing = missingOverviewSources.filter { !activeDays.contains($0) }.map(\.title)
+        if !outsideRange.isEmpty {
+            parts.append("近 30 天另有 \(outsideRange.joined(separator: "、"))")
+        }
+        if !missing.isEmpty {
+            parts.append("范围内无 \(missing.joined(separator: "、"))")
+        }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: Controls
 
     private var controls: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 4) {
-                scopeChip(
-                    title: "总览",
-                    tint: PanelPalette.accent,
-                    isActive: isShowingOverview,
-                    action: selectOverview
-                )
-                Menu {
-                    ForEach(eligibleSources, id: \.rawValue) { source in
-                        Button(source.title) { selectSource(source) }
-                    }
-                } label: {
-                    Text(isShowingOverview ? "按来源" : usage.activeSource.title)
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .fixedSize()
-                Spacer(minLength: 2)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                sourceStrip
+                Spacer(minLength: 4)
+                rangeControl
             }
 
-            // The header owns refresh; range, discovery, and freshness share
-            // one line so four source chips still fit a narrow panel.
             HStack(spacing: 7) {
-                UsageRangeControl(selection: $usage.selectedRange)
-
+                freshnessView
                 Spacer(minLength: 4)
-
                 discoverEntry
-
-                Text(freshness)
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .help(lastScanHelp)
             }
 
             autoConfigStatus
         }
     }
 
-    private func scopeChip(
+    @ViewBuilder
+    private var sourceStrip: some View {
+        if eligibleSources.count <= 3 {
+            HStack(spacing: 3) {
+                scopePill(
+                    title: "总览",
+                    tint: PanelPalette.accent,
+                    isActive: isShowingOverview,
+                    action: selectOverview
+                )
+                ForEach(eligibleSources, id: \.rawValue) { source in
+                    scopePill(
+                        title: source.title,
+                        tint: tint(for: source),
+                        isActive: !isShowingOverview && usage.activeSource == source,
+                        action: { selectSource(source) }
+                    )
+                }
+            }
+        } else {
+            HStack(spacing: 4) {
+                scopePill(
+                    title: "总览",
+                    tint: PanelPalette.accent,
+                    isActive: isShowingOverview,
+                    action: selectOverview
+                )
+                sourceMenu
+            }
+        }
+    }
+
+    private func scopePill(
         title: String,
         tint: Color,
         isActive: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 4) {
+            HStack(spacing: 4.5) {
                 Circle()
-                    .fill(isActive ? tint : Color.secondary.opacity(0.45))
-                    .frame(width: 4.5, height: 4.5)
+                    .fill(isActive ? tint : tint.opacity(0.45))
+                    .frame(width: 5, height: 5)
                 Text(title)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 10, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? Color.primary : Color.secondary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 5)
-            .padding(.vertical, 3.5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(isActive ? tint.opacity(0.11) : PanelPalette.surfaceQuiet)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(
-                        isActive ? tint.opacity(0.18) : PanelPalette.hairline,
-                        lineWidth: 0.5
-                    )
-            )
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background {
+                if isActive {
+                    Capsule(style: .continuous)
+                        .fill(tint.opacity(0.13))
+                        .matchedGeometryEffect(id: "usage-scope-pill", in: scopeNamespace)
+                }
+            }
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isActive ? [.isSelected] : [])
         .accessibilityLabel(title)
+    }
+
+    private var sourceMenu: some View {
+        Menu {
+            ForEach(eligibleSources, id: \.rawValue) { source in
+                Button(source.title) { selectSource(source) }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(
+                        isShowingOverview
+                            ? Color.secondary.opacity(0.42)
+                            : tint(for: usage.activeSource)
+                    )
+                    .frame(width: 5, height: 5)
+                Text(isShowingOverview ? "按来源" : usage.activeSource.title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(isShowingOverview ? Color.secondary : Color.primary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .semibold))
+                    .foregroundStyle(isShowingOverview ? Color.secondary : Color.primary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(
+                        isShowingOverview
+                            ? PanelPalette.surfaceQuiet
+                            : tint(for: usage.activeSource).opacity(0.14)
+                    )
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        isShowingOverview
+                            ? PanelPalette.hairline
+                            : tint(for: usage.activeSource).opacity(0.26),
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("选择一个本地来源，只看它自己的用量")
+        .accessibilityLabel(isShowingOverview ? "按来源选择" : "来源：\(usage.activeSource.title)")
+    }
+
+    private var rangeControl: some View {
+        HStack(spacing: 1.5) {
+            ForEach(UsageRange.allCases) { range in
+                let isSelected = range == usage.selectedRange
+                Button {
+                    if reduceMotion {
+                        usage.selectedRange = range
+                    } else {
+                        withAnimation(PanelMotion.snap) {
+                            usage.selectedRange = range
+                        }
+                    }
+                } label: {
+                    Text(range.title)
+                        .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? PanelPalette.accent : Color.secondary)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3.5)
+                        .background {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(PanelPalette.surfaceElevated)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .strokeBorder(PanelPalette.accent.opacity(0.24), lineWidth: 0.5)
+                                    )
+                                    .matchedGeometryEffect(id: "usage-range-pill", in: rangeNamespace)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                .accessibilityLabel("时间范围：\(range.caption)")
+            }
+        }
+        .padding(2)
+        .background(
+            Capsule(style: .continuous)
+                .fill(PanelPalette.surfaceQuiet)
+        )
+    }
+
+    private var freshnessView: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "clock")
+                .font(.system(size: 8.5, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+            Text(freshness)
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .help(lastScanHelp)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(lastScanHelp)
     }
 
     private var hasAvailabilityNotes: Bool {
@@ -527,8 +978,6 @@ struct UsagePanelBody: View {
     // MARK: Auto configuration
 
     private func startAutoConfigure() {
-        // One in-flight discovery at a time. The button is disabled while it
-        // runs, so repeated clicks cannot queue duplicate writes.
         guard !isAutoConfiguring else { return }
         isAutoConfiguring = true
         autoConfigMessage = nil
@@ -540,8 +989,6 @@ struct UsagePanelBody: View {
             if added > 0 {
                 autoConfigFailed = false
                 autoConfigMessage = "已启用 \(added) 个本地来源。"
-                // AppModel starts the corresponding scan itself; the settings
-                // change observer has already invalidated any previous rows.
             } else {
                 autoConfigFailed = true
                 autoConfigMessage = "未发现可用的本地用量来源。可在设置中手动指定日志或数据库路径。"
@@ -553,32 +1000,32 @@ struct UsagePanelBody: View {
         Button {
             startAutoConfigure()
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 if isAutoConfiguring {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.5)
-                        .frame(width: 8, height: 8)
+                        .frame(width: 9, height: 9)
                 } else {
                     Image(systemName: "sparkle.magnifyingglass")
-                        .font(.system(size: 8))
+                        .font(.system(size: 9))
                 }
                 Text(isAutoConfiguring ? "正在发现…" : title)
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(PanelPalette.accent)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3.5)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
             .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(PanelPalette.accent.opacity(0.12))
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(PanelPalette.selectedFill)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(PanelPalette.accent.opacity(0.18), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(PanelPalette.accent.opacity(0.24), lineWidth: 0.6)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .opacity(isAutoConfiguring ? 0.65 : 1)
         }
         .buttonStyle(.plain)
@@ -590,47 +1037,43 @@ struct UsagePanelBody: View {
     private func secondaryAction(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
             .buttonStyle(.plain)
-            .font(.system(size: 9.5, weight: .medium))
+            .font(.system(size: 10.5, weight: .medium))
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3.5)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
             .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(PanelPalette.surfaceQuiet)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .strokeBorder(PanelPalette.hairline, lineWidth: 0.5)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 
     private var discoverEntry: some View {
         Button {
             startAutoConfigure()
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 if isAutoConfiguring {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.45)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 8, height: 8)
                 } else {
                     Image(systemName: "sparkle.magnifyingglass")
-                        .font(.system(size: 7.5))
+                        .font(.system(size: 8.5))
                 }
                 Text(isAutoConfiguring ? "发现中" : "发现来源")
-                    .font(.system(size: 8.5, weight: .medium))
+                    .font(.system(size: 9.5, weight: .medium))
                     .lineLimit(1)
             }
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 3.5)
             .background(Capsule(style: .continuous).fill(PanelPalette.surfaceQuiet))
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(PanelPalette.hairline, lineWidth: 0.5)
-            )
             .contentShape(Capsule(style: .continuous))
             .opacity(isAutoConfiguring ? 0.65 : 1)
         }
@@ -643,12 +1086,12 @@ struct UsagePanelBody: View {
     @ViewBuilder
     private var autoConfigStatus: some View {
         if let message = autoConfigMessage {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Image(systemName: autoConfigFailed ? "info.circle" : "checkmark.circle")
-                    .font(.system(size: 8))
+                    .font(.system(size: 9))
                     .foregroundStyle(autoConfigFailed ? PanelPalette.warning : PanelPalette.success)
                 Text(message)
-                    .font(.system(size: 8.5))
+                    .font(.system(size: 9.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if autoConfigFailed, usage.hasEnabledSources {
@@ -656,7 +1099,7 @@ struct UsagePanelBody: View {
                         model.openSettings?()
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 8.5, weight: .medium))
+                    .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(PanelPalette.accent)
                 }
                 Spacer(minLength: 0)
@@ -666,6 +1109,24 @@ struct UsagePanelBody: View {
     }
 
     // MARK: Notices
+
+    @ViewBuilder
+    private var noticeStack: some View {
+        VStack(spacing: 6) {
+            if hasAvailabilityNotes {
+                availabilityNotice
+            }
+            if let scanError = usage.scanError {
+                PanelNotice(kind: .error, title: "扫描失败", detail: scanError)
+            }
+            if let queryError = usage.queryError {
+                PanelNotice(kind: .error, title: "读取失败", detail: queryError)
+            }
+            if !usage.failures.isEmpty {
+                partialNotice
+            }
+        }
+    }
 
     private var availabilityNotice: some View {
         let lines = UsageSource.configurableUsageSources.compactMap { source -> String? in
@@ -682,7 +1143,7 @@ struct UsagePanelBody: View {
     private var partialNotice: some View {
         PanelNotice(
             kind: .warning,
-            title: "部分数据：\(usage.failures.count) 个位置读取失败",
+            title: "部分读取失败 · \(usage.failures.count) 处",
             detail: usage.failures.prefix(2).joined(separator: "\n")
         )
     }
@@ -710,18 +1171,11 @@ struct UsagePanelBody: View {
         }
     }
 
-    /// The heatmap's scope follows the visible page, not the source picker.
-    /// The engine uses the same value for both its 30-day totals and the
-    /// selected day's source/model query.
     private var heatmapScope: UsageHeatmapScope {
         isShowingOverview ? .overview : .source(usage.activeSource)
     }
 
     private var heatmapState: UsageHeatmapCardState? {
-        // The engine owns the async query; only draw rows that are tagged with
-        // the exact scope this page is showing. A mismatch means the switch is
-        // still in flight, so show the compact loading row instead of the
-        // previous scope's grid.
         guard usage.dailyScope == heatmapScope else {
             return usage.dailyPhase == .idle ? nil : .loading
         }
@@ -729,8 +1183,6 @@ struct UsagePanelBody: View {
         case .idle:
             return nil
         case .loading:
-            // Keep the previous grid on screen while a same-scope reload
-            // runs; only an empty first load shows the compact loading row.
             return usage.dailyTotals.isEmpty ? .loading : .ready(heatmapGrid)
         case .ready:
             return .ready(heatmapGrid)
@@ -764,180 +1216,232 @@ struct UsagePanelBody: View {
         )
     }
 
-    // MARK: Totals
+    // MARK: Breakdown & Always-Discoverable Model Details (Frameless)
 
-    private var overviewTotalsCard: some View {
-        let aggregate = overview
-        return PanelSurface {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("总览 · \(usage.selectedRange.caption)")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .lineLimit(1)
+    private func breakdownSurface(includeModelDetail: Bool, isOverview: Bool) -> some View {
+        let baseSummaries = isOverview ? overviewSummaries : usage.visibleSummaries
+        let hasModels = includeModelDetail && !baseSummaries.isEmpty
+        let hasOpenCodeGo = (!isOverview ? usage.activeSource == .openCode : true) && !openCodeGoSummaries.isEmpty
+        let hasDeepSeek = isOverview && !deepSeekSummaries.isEmpty
 
-                totalsGrid(aggregate, modelCaption: "点击来源查看明细")
-
-                if let coverage = overviewCoverage {
-                    Text(coverage)
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if aggregate.didClamp {
-                    Text("合计超出 Int64 范围，已按上限饱和显示。")
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(PanelPalette.warning)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        return VStack(spacing: 0) {
+            if hasModels || hasOpenCodeGo || hasDeepSeek {
+                PanelDivider(leadingInset: 14, trailingInset: 14, opacity: 0.7)
             }
-            .padding(10)
+            if hasModels {
+                modelDetailSection(baseSummaries: baseSummaries, showSourceCaption: isOverview)
+            }
+            if hasOpenCodeGo {
+                if hasModels { PanelDivider(leadingInset: 14, trailingInset: 14, opacity: 0.7) }
+                providerDisclosureRow(
+                    title: "OpenCode Go 渠道汇总",
+                    summaries: openCodeGoSummaries,
+                    expanded: $showsOpenCodeGoUsage
+                )
+            }
+            if hasDeepSeek {
+                if hasModels || hasOpenCodeGo { PanelDivider(leadingInset: 14, trailingInset: 14, opacity: 0.7) }
+                providerDisclosureRow(
+                    title: "DeepSeek 汇总",
+                    summaries: deepSeekSummaries,
+                    expanded: $showsDeepSeekOverview
+                )
+            }
         }
     }
 
-    private var sourceTotalsCard: some View {
-        let aggregate = UsageOverviewAggregate.make(
-            from: usage.visibleSummaries,
-            sources: [usage.activeSource]
-        )
-        return PanelSurface {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("\(usage.activeSource.title) · \(usage.selectedRange.caption)")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .lineLimit(1)
-
-                totalsGrid(aggregate, modelCaption: aggregate.modelCount > 0 ? "展开查看" : nil)
-
-                if aggregate.didClamp {
-                    Text("合计超出 Int64 范围，已按上限饱和显示。")
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(PanelPalette.warning)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .padding(10)
-        }
-    }
-
-    private func totalsGrid(
-        _ aggregate: UsageOverviewAggregate,
-        modelCaption: String?
+    private func providerDisclosureRow(
+        title: String,
+        summaries: [UsageSummary],
+        expanded: Binding<Bool>
     ) -> some View {
-        LazyVGrid(
-            columns: [
-                GridItem(.flexible(), spacing: 8),
-                GridItem(.flexible(), spacing: 8),
-                GridItem(.flexible(), spacing: 8)
-            ],
-            spacing: 8
-        ) {
-            UsageMetric(
-                title: "请求 / 回合",
-                value: Display.compactCount(Int64(aggregate.requests)),
-                exact: Display.count(Int64(aggregate.requests)) + " 次"
-            )
-            UsageMetric(
-                title: "输入",
-                value: Display.compactCount(aggregate.input),
-                exact: Display.count(aggregate.input) + " tokens"
-            )
-            UsageMetric(
-                title: "输出",
-                value: Display.compactCount(aggregate.output),
-                exact: Display.count(aggregate.output) + " tokens"
-            )
-            UsageMetric(
-                title: "缓存",
-                value: aggregate.cached.map { Display.compactCount($0) } ?? "—",
-                caption: aggregate.cached == nil ? "部分模型缺失" : nil,
-                exact: aggregate.cached.map { Display.count($0) + " tokens" }
-            )
-            UsageMetric(
-                title: "推理",
-                value: aggregate.reasoning.map { Display.compactCount($0) } ?? "—",
-                caption: aggregate.reasoning == nil ? "部分模型缺失" : nil,
-                exact: aggregate.reasoning.map { Display.count($0) + " tokens" }
-            )
-            UsageMetric(
-                title: "模型",
-                value: "\(aggregate.modelCount)",
-                caption: modelCaption,
-                exact: "\(aggregate.modelCount) 个模型"
-            )
+        let aggregate = UsageOverviewAggregate.make(from: summaries)
+        return DisclosureGroup(isExpanded: expanded) {
+            VStack(alignment: .leading, spacing: 9) {
+                providerTotalsRow(aggregate)
+                ForEach(Array(summaries.enumerated()), id: \.offset) { index, summary in
+                    if index > 0 {
+                        PanelDivider(leadingInset: 2)
+                    }
+                    UsageModelRow(summary: summary, sourceCaption: summary.source.title)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 2)
+            .padding(.bottom, 10)
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(Display.count(Int64(aggregate.requests)))
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                Text("次")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
         }
+        .help("这些请求已按调用客户端计入总览。")
     }
 
-    private var overviewCoverage: String? {
-        guard overview.hasRows else { return nil }
-        let included = overview.sourcesWithData.map(\.title).joined(separator: "、")
-        var text = "已汇总 \(included)"
-        let missing = missingOverviewSources.map(\.title)
-        if !missing.isEmpty {
-            text += "；暂无记录：\(missing.joined(separator: "、"))"
+    private func providerTotalsRow(_ aggregate: UsageOverviewAggregate) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            providerReading(
+                "请求",
+                value: Display.count(Int64(aggregate.requests)),
+                exact: "\(Display.count(Int64(aggregate.requests))) 次"
+            )
+            providerReading(
+                "输入",
+                value: Display.compactCount(aggregate.input),
+                exact: "\(Display.count(aggregate.input)) tokens"
+            )
+            providerReading(
+                "输出",
+                value: Display.compactCount(aggregate.output),
+                exact: "\(Display.count(aggregate.output)) tokens"
+            )
+            providerReading(
+                "缓存",
+                value: aggregate.cached.map { Display.compactCount($0) } ?? "—",
+                exact: aggregate.cached.map { "\(Display.count($0)) tokens" } ?? "无明细"
+            )
         }
-        return text
+        .accessibilityElement(children: .contain)
+    }
+
+    private func providerReading(_ label: String, value: String, exact: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.system(size: 8.5))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("\(label)：\(exact)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(exact)
     }
 
     // MARK: Models
 
-    private var modelDetailCard: some View {
-        PanelSurface {
-            VStack(spacing: 0) {
-                Button {
-                    showsModelDetail.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "list.bullet.rectangle")
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(PanelPalette.accent)
-                        Text("模型明细")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("\(usage.visibleSummaries.count) 个")
-                            .font(.system(size: 8.5))
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Text(showsModelDetail ? "收起" : "展开")
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundStyle(PanelPalette.accent)
-                        Image(systemName: showsModelDetail ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 7.5, weight: .semibold))
-                            .foregroundStyle(PanelPalette.accent)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("展开每个模型的请求、token 与速度口径")
-                .accessibilityLabel(showsModelDetail ? "收起模型明细" : "展开模型明细")
+    private func modelDetailSection(baseSummaries: [UsageSummary], showSourceCaption: Bool) -> some View {
+        let filtered = showsDeepSeekOnly
+            ? baseSummaries.filter(UsageOverviewAggregate.isDeepSeek)
+            : baseSummaries
+        let displayed = showsModelDetail ? filtered : Array(filtered.prefix(3))
+        let peakRequests = max(1, filtered.map(\.requests).max() ?? 1)
+        let hasDeepSeek = baseSummaries.contains(where: UsageOverviewAggregate.isDeepSeek)
 
-                if showsModelDetail {
-                    PanelDivider()
-                    Toggle("仅 DeepSeek 模型", isOn: $showsDeepSeekOnly)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 9.5))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if modelDetails.isEmpty {
-                        Text("这个范围内没有 DeepSeek 模型记录")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
-                            .padding(9)
-                    }
-                    ForEach(Array(modelDetails.enumerated()), id: \.offset) { index, summary in
-                        if index > 0 {
-                            PanelDivider()
+        return VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(PanelPalette.accent)
+                Text("模型与来源明细")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("\(filtered.count) 个")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+
+                if hasDeepSeek {
+                    deepSeekFilterChip
+                }
+
+                if filtered.count > 3 {
+                    Button {
+                        if reduceMotion {
+                            showsModelDetail.toggle()
+                        } else {
+                            withAnimation(PanelMotion.transition) {
+                                showsModelDetail.toggle()
+                            }
                         }
-                        UsageModelRow(summary: summary)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(showsModelDetail ? "收起" : "全部 \(filtered.count)")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Image(systemName: showsModelDetail ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 7.5, weight: .bold))
+                        }
+                        .foregroundStyle(PanelPalette.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule(style: .continuous).fill(PanelPalette.selectedFill))
+                        .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showsModelDetail ? "收起模型明细" : "展开全部模型明细")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            if displayed.isEmpty {
+                Text("这个范围内没有 DeepSeek 模型记录")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            } else {
+                ForEach(Array(displayed.enumerated()), id: \.offset) { index, summary in
+                    if index > 0 {
+                        PanelDivider(leadingInset: 14, trailingInset: 14, opacity: 0.65)
+                    }
+                    UsageModelRow(
+                        summary: summary,
+                        sourceCaption: showSourceCaption ? summary.source.title : nil,
+                        shareFraction: Double(summary.requests) / Double(peakRequests),
+                        shareTint: tint(for: summary.source)
+                    )
                 }
             }
         }
     }
 
-    private var modelDetails: [UsageSummary] {
-        guard showsDeepSeekOnly else { return usage.visibleSummaries }
-        return usage.visibleSummaries.filter(UsageOverviewAggregate.isDeepSeek)
+    private var deepSeekFilterChip: some View {
+        Button {
+            showsDeepSeekOnly.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: showsDeepSeekOnly ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 9.5, weight: .medium))
+                Text("仅 DeepSeek")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(showsDeepSeekOnly ? PanelPalette.accent : Color.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(showsDeepSeekOnly ? PanelPalette.selectedFill : PanelPalette.surfaceQuiet)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        showsDeepSeekOnly ? PanelPalette.accent.opacity(0.24) : PanelPalette.hairline,
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(showsDeepSeekOnly ? [.isSelected] : [])
+        .accessibilityLabel("仅显示 DeepSeek 模型")
+        .help("只列出 DeepSeek 模型；请求与 token 的统计口径不变")
     }
 
     // MARK: Footer link
@@ -951,9 +1455,9 @@ struct UsagePanelBody: View {
             HStack(spacing: 3) {
                 Text("OpenCode Zen 余额与账单")
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 7, weight: .semibold))
+                    .font(.system(size: 8, weight: .semibold))
             }
-            .font(.system(size: 8.5))
+            .font(.system(size: 9.5))
             .foregroundStyle(.secondary)
             .contentShape(Rectangle())
         }
@@ -980,51 +1484,6 @@ struct UsagePanelBody: View {
     }
 }
 
-// MARK: - Range control
-//
-// A small custom segmented control instead of AppKit's `Picker`: it keeps the
-// panel's ink, renders in offscreen QA, and has the same keyboard/accessibility
-// semantics.
-
-private struct UsageRangeControl: View {
-    @Binding var selection: UsageRange
-
-    var body: some View {
-        HStack(spacing: 1) {
-            ForEach(UsageRange.allCases) { range in
-                let isSelected = range == selection
-                Button {
-                    selection = range
-                } label: {
-                    Text(range.title)
-                        .font(.system(size: 8.5, weight: .medium))
-                        .foregroundStyle(isSelected ? PanelPalette.accent : Color.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .frame(maxWidth: .infinity)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(isSelected ? PanelPalette.selectedFill : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-            }
-        }
-        .padding(1.5)
-        .frame(width: 128)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(PanelPalette.surfaceQuiet)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(PanelPalette.hairline, lineWidth: 0.5)
-        )
-    }
-}
-
 // MARK: - Empty state
 
 private struct UsageEmptyState: View {
@@ -1035,33 +1494,33 @@ private struct UsageEmptyState: View {
     var action: (() -> Void)?
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 11) {
             ZStack {
                 Circle()
-                    .fill(PanelPalette.accent.opacity(0.09))
+                    .fill(PanelPalette.accent.opacity(0.10))
                 Image(systemName: symbol)
-                    .font(.system(size: 13, weight: .regular))
+                    .font(.system(size: 14, weight: .regular))
                     .foregroundStyle(PanelPalette.accent)
             }
-            .frame(width: 30, height: 30)
+            .frame(width: 32, height: 32)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                 Text(message)
-                    .font(.system(size: 9.5))
+                    .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let actionTitle, let action {
                     Button(actionTitle, action: action)
                         .buttonStyle(.plain)
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(PanelPalette.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                         .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(PanelPalette.accent.opacity(0.10))
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(PanelPalette.selectedFill)
                         )
                         .padding(.top, 1)
                 }
@@ -1070,76 +1529,69 @@ private struct UsageEmptyState: View {
     }
 }
 
-// MARK: - Metric
-
-private struct UsageMetric: View {
-    let title: String
-    let value: String
-    var caption: String?
-    var exact: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0.5) {
-            Text(title)
-                .font(.system(size: 8.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text(value)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            if let caption {
-                Text(caption)
-                    .font(.system(size: 7.5))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .help("\(title)：\(accessibilityText)")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title)
-        .accessibilityValue(accessibilityText)
-    }
-
-    private var accessibilityText: String {
-        var text = exact ?? value
-        if let caption {
-            text += "，\(caption)"
-        }
-        return text
-    }
-}
-
 // MARK: - Model row
 
 struct UsageModelRow: View {
     let summary: UsageSummary
+    var sourceCaption: String?
+    var shareFraction: Double?
+    var shareTint: Color = PanelPalette.accent
+
+    init(
+        summary: UsageSummary,
+        sourceCaption: String? = nil,
+        shareFraction: Double? = nil,
+        shareTint: Color = PanelPalette.accent
+    ) {
+        self.summary = summary
+        self.sourceCaption = sourceCaption
+        self.shareFraction = shareFraction
+        self.shareTint = shareTint
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 4.5) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(summary.model)
                     .font(.system(size: 11, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(summary.model)
+                if let sourceCaption {
+                    Text(sourceCaption)
+                        .font(.system(size: 8.5, weight: .medium))
+                        .foregroundStyle(shareTint)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(shareTint.opacity(0.11))
+                        )
+                }
                 Spacer(minLength: 4)
                 Text("\(summary.requests)")
-                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
                     .monospacedDigit()
-                Text("请求")
+                Text("次")
                     .font(.system(size: 8.5))
                     .foregroundStyle(.secondary)
             }
 
-            Text(summary.provider)
-                .font(.system(size: 8.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            if let shareFraction {
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule(style: .continuous)
+                            .fill(PanelPalette.track)
+                        Capsule(style: .continuous)
+                            .fill(shareTint.opacity(0.85))
+                            .frame(width: max(4, proxy.size.width * CGFloat(min(1, max(0, shareFraction)))))
+                    }
+                }
+                .frame(height: 2.5)
+                .accessibilityHidden(true)
+            }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 tokenMetric("输入", summary.inputTokens)
                 tokenMetric("输出", summary.outputTokens)
                 tokenMetric("缓存", summary.cachedInputTokens)
@@ -1147,9 +1599,16 @@ struct UsageModelRow: View {
             }
 
             HStack(spacing: 5) {
+                Text(summary.provider)
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                Text("·")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(.tertiary)
                 if let speed = summary.outputTokensPerSecond, summary.speedSamples > 0 {
                     Text(Display.speed(speed))
-                        .font(.system(size: 9.5, weight: .medium))
+                        .font(.system(size: 9, weight: .medium))
                         .monospacedDigit()
                     Text("· \(summary.speedSamples) 样本")
                         .font(.system(size: 8.5))
@@ -1160,17 +1619,25 @@ struct UsageModelRow: View {
                         .lineLimit(1)
                         .help(summary.speedBasis ?? "")
                 } else {
-                    Text("速度：无可靠时长，不计算")
+                    Text("速度 — 无可信时长")
                         .font(.system(size: 8.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.tertiary)
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7.5)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(summary.model)，\(summary.provider)")
+        .accessibilityLabel(accessibilityLabel)
         .accessibilityValue(accessibilityDetail)
+    }
+
+    private var accessibilityLabel: String {
+        var label = "\(summary.model)，\(summary.provider)"
+        if let sourceCaption {
+            label += "，\(sourceCaption)"
+        }
+        return label
     }
 
     private var accessibilityDetail: String {
@@ -1182,20 +1649,21 @@ struct UsageModelRow: View {
         if let speed = summary.outputTokensPerSecond, summary.speedSamples > 0 {
             parts.append("速度 \(Display.speed(speed))，\(summary.speedSamples) 个样本")
         } else {
-            parts.append("速度未计算，无可靠时长")
+            parts.append("速度未计算，无可信时长")
         }
         return parts.joined(separator: "，")
     }
 
     private func tokenMetric(_ title: String, _ value: Int64?) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        HStack(spacing: 3) {
             Text(title)
-                .font(.system(size: 7.5))
+                .font(.system(size: 8.5))
                 .foregroundStyle(.secondary)
             Text(Display.compactCount(value))
-                .font(.system(size: 9.5, weight: .medium))
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .help(value.map { "\(title)：\(Display.count($0)) tokens" } ?? "\(title)：无数据")

@@ -322,6 +322,15 @@ enum QuotaAccountPhase: Equatable {
     var isLive: Bool { self == .current }
 }
 
+/// Display-safe official subscription tier for a Codex account.
+///
+/// `displayName` is the source's complete name (for example "ChatGPT Plus").
+/// The panel copies it verbatim and never derives a tier from usage, dates, or
+/// profile text; a missing plan stays missing.
+struct QuotaPlanSummary: Equatable {
+    let displayName: String
+}
+
 struct QuotaAccountSummary: Identifiable {
     let id: String
     let fingerprint: String
@@ -329,6 +338,11 @@ struct QuotaAccountSummary: Identifiable {
     let name: String
     let sourceTitle: String
     let sourceDetail: String?
+    /// Official subscription tier, Codex only. `nil` means the source did not
+    /// report one, not that the account is on a free tier.
+    let plan: QuotaPlanSummary?
+    let subscriptionEndsAt: Date?
+    let openCodeRecovery: OpenCodeRecovery?
     let phase: QuotaAccountPhase
     let configurationNote: String?
     let windows: [QuotaMeter]
@@ -353,8 +367,99 @@ struct QuotaAccountSummary: Identifiable {
         return phase.compactNote
     }
 
+    /// The complete plan name exactly as the source reported it. Blank values
+    /// collapse to `nil` so the detail shows the explicit missing state.
+    var planDisplayName: String? {
+        guard let plan else { return nil }
+        let name = plan.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
+    /// Provenance of the plan text. A cached or snapshot reading must not
+    /// present the tier as a live value.
+    var planProvenanceNote: String? {
+        switch phase {
+        case .cached:
+            return "缓存"
+        case .snapshot:
+            return "本地快照"
+        case .failed, .loading:
+            return plan != nil ? "上次读取" : nil
+        default:
+            return nil
+        }
+    }
+
+    var planAccessibilityText: String {
+        guard let planDisplayName else {
+            if let note = planProvenanceNote {
+                return "订阅档位未提供，\(note)"
+            }
+            return "订阅档位未提供"
+        }
+        if let note = planProvenanceNote {
+            return "订阅 \(planDisplayName)，\(note)"
+        }
+        return "订阅 \(planDisplayName)"
+    }
+
     var isLive: Bool {
         phase == .current && isConfigured && !isSnapshot
+    }
+
+    var isOfflineSnapshot: Bool {
+        isSnapshot || phase == .snapshot
+    }
+
+    var requiresAttention: Bool {
+        phase == .failed || phase == .unconfigured || openCodeRecovery != nil
+    }
+
+    var visualBadge: QuotaAccountVisualBadge {
+        if let recovery = openCodeRecovery {
+            switch recovery {
+            case .unlock, .settings:
+                return .authRequired
+            }
+        }
+        switch phase {
+        case .current:
+            return .live
+        case .cached:
+            return .cached
+        case .loading:
+            return .loading
+        case .snapshot:
+            return .snapshot
+        case .failed:
+            return .failed
+        case .unconfigured:
+            return .unconfigured
+        case .empty:
+            return .empty
+        }
+    }
+
+    var shortRecoveryTitle: String? {
+        if let recovery = openCodeRecovery {
+            switch recovery {
+            case .unlock:
+                return "解锁钥匙串"
+            case .settings:
+                return "检查绑定"
+            }
+        }
+        if retryAt != nil {
+            return "冷却中"
+        }
+        switch phase {
+        case .failed, .empty:
+            return canRefresh ? "重试" : "详情"
+        case .unconfigured:
+            return "去设置"
+        default:
+            return nil
+        }
     }
 
     var canFocus: Bool {
@@ -377,6 +482,9 @@ struct QuotaAccountSummary: Identifiable {
 
     var accessibilitySummary: String {
         var parts = [name, provider.title]
+        if let planDisplayName {
+            parts.append("订阅 \(planDisplayName)")
+        }
         if let headlineMeter {
             parts.append(meterAccessibility(headlineMeter))
         }
@@ -407,6 +515,45 @@ struct QuotaAccountSummary: Identifiable {
             return "\(meter.shortLabel)剩余 \(text)"
         }
         return "\(meter.shortLabel)无数据"
+    }
+}
+
+enum QuotaAccountVisualBadge: Equatable {
+    case live
+    case cached
+    case loading
+    case snapshot
+    case authRequired
+    case failed
+    case unconfigured
+    case empty
+}
+
+enum QuotaProviderFilter: Hashable, Identifiable {
+    case all
+    case provider(QuotaProviderKind)
+    case attention
+
+    var id: String {
+        switch self {
+        case .all:
+            return "all"
+        case let .provider(kind):
+            return "provider:\(kind.rawValue)"
+        case .attention:
+            return "attention"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .all:
+            return "全部"
+        case let .provider(kind):
+            return kind.title
+        case .attention:
+            return "需处理"
+        }
     }
 }
 
@@ -550,8 +697,87 @@ struct QuotaPanelSnapshot {
     var failureCount: Int {
         allAccounts.filter { $0.phase == .failed }.count
     }
+    var attentionCount: Int {
+        allAccounts.filter(\.requiresAttention).count
+    }
+    var snapshotCount: Int {
+        allAccounts.filter(\.isOfflineSnapshot).count
+    }
     var hasAnyReading: Bool {
         allAccounts.contains { $0.headlineMeter != nil }
+    }
+
+    var availableFilters: [QuotaProviderFilter] {
+        var filters: [QuotaProviderFilter] = [.all]
+        for group in groups where !group.accounts.isEmpty {
+            filters.append(.provider(group.provider))
+        }
+        if attentionCount > 0 {
+            filters.append(.attention)
+        }
+        return filters
+    }
+
+    func count(for filter: QuotaProviderFilter) -> Int {
+        switch filter {
+        case .all:
+            return accountCount
+        case let .provider(provider):
+            return providerCount(for: provider)
+        case .attention:
+            return attentionCount
+        }
+    }
+
+    func providerCount(for provider: QuotaProviderKind) -> Int {
+        groups.first(where: { $0.provider == provider })?.accounts.count ?? 0
+    }
+
+    func filteredGroups(for filter: QuotaProviderFilter) -> [QuotaServiceGroup] {
+        switch filter {
+        case .all:
+            return groups.filter { !$0.accounts.isEmpty }
+        case let .provider(provider):
+            return groups.filter { $0.provider == provider && !$0.accounts.isEmpty }
+        case .attention:
+            return groups.compactMap { group in
+                let matching = group.accounts.filter(\.requiresAttention)
+                return matching.isEmpty ? nil : QuotaServiceGroup(provider: group.provider, accounts: matching)
+            }
+        }
+    }
+
+    static func orderedAccounts(in group: QuotaServiceGroup) -> [QuotaAccountSummary] {
+        group.accounts.sorted { lhs, rhs in
+            let leftRank = attentionRank(lhs)
+            let rightRank = attentionRank(rhs)
+            if leftRank != rightRank { return leftRank < rightRank }
+
+            let left = lhs.headlineMeter?.percent
+            let right = rhs.headlineMeter?.percent
+            switch (left, right) {
+            case let (left?, right?):
+                if left != right { return left < right }
+            case (.some, .none):
+                return true
+            case (.none, .some):
+                return false
+            case (.none, .none):
+                break
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    private static func attentionRank(_ account: QuotaAccountSummary) -> Int {
+        switch account.phase {
+        case .failed:
+            return 0
+        case .unconfigured:
+            return 1
+        default:
+            return 2
+        }
     }
 
     func account(id: String) -> QuotaAccountSummary? {

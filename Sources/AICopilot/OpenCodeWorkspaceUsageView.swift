@@ -101,9 +101,14 @@ struct OpenCodeWorkspaceUsageView: View {
         guard let account = requested.account, !Task.isCancelled else { return }
         result = nil
         error = nil
-        guard case let .found(key) = model.lookupOpenCodeKey(for: account) else {
+        let lookup = model.lookupOpenCodeKey(for: account)
+        guard case let .found(key) = lookup else {
             isLoading = false
-            error = "无法读取这个账号的 API Key。"
+            if case .accessDenied = lookup, account.keySource.keychainReference != nil {
+                error = "请在设置中为这个 OpenCode Go 账号授权钥匙串访问。"
+            } else {
+                error = "无法读取这个账号的 API Key。"
+            }
             return
         }
         isLoading = true

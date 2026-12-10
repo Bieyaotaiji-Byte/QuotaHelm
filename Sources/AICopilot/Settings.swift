@@ -8,23 +8,36 @@ struct CodexProfile: Codable, Identifiable, Equatable {
     var homePath: String
     var executablePath: String
     var enabled: Bool
+    /// Manually recorded subscription end day.
+    ///
+    /// The official Codex App Server `PlanType` never exposes a billing date,
+    /// so this local annotation is the only source for that column. `nil` means
+    /// "not recorded", never "no subscription". Record through
+    /// `setSubscriptionEndDate` so the value stays a day anchor; display through
+    /// `CodexSubscriptionDate` so the time component is never presented.
+    var subscriptionEndsAt: Date?
 
     init(
         id: UUID = UUID(),
         name: String = "",
         homePath: String = "",
         executablePath: String = "",
-        enabled: Bool = true
+        enabled: Bool = true,
+        subscriptionEndsAt: Date? = nil
     ) {
         self.id = id
         self.name = name
         self.homePath = homePath
         self.executablePath = executablePath
         self.enabled = enabled
+        self.subscriptionEndsAt = subscriptionEndsAt
     }
 
     /// Profiles persisted before per-account toggles existed have no `enabled`
     /// field; treat them as enabled instead of discarding the configuration.
+    /// `subscriptionEndsAt` is likewise optional: missing, null, or malformed
+    /// values decode as "not recorded" so one bad annotation cannot reset the
+    /// whole settings blob.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
@@ -32,6 +45,68 @@ struct CodexProfile: Codable, Identifiable, Equatable {
         homePath = try container.decodeIfPresent(String.self, forKey: .homePath) ?? ""
         executablePath = try container.decodeIfPresent(String.self, forKey: .executablePath) ?? ""
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        let storedEnd: Date? = try? container.decodeIfPresent(Date.self, forKey: .subscriptionEndsAt)
+        subscriptionEndsAt = storedEnd
+    }
+}
+
+extension CodexProfile {
+    /// Applies a new `CODEX_HOME` and drops the manual subscription day when the
+    /// canonical directory changes.
+    ///
+    /// A recorded day belongs to one login context. Keeping it across an
+    /// account switch would silently apply one account's billing date to
+    /// another, so both the file picker and committed text edits go through
+    /// this method. A textual change that canonicalizes to the same directory
+    /// (trailing slash, symlink, `..`) keeps the date.
+    mutating func setHomePath(_ raw: String) {
+        let previous = CodexProfileIdentity.canonicalHome(homePath)
+        let next = CodexProfileIdentity.canonicalHome(raw)
+        homePath = raw
+        if previous != next {
+            subscriptionEndsAt = nil
+        }
+    }
+
+    /// Records (or clears, with `nil`) the manual subscription end day.
+    /// A non-nil value is anchored to the selected calendar day; the time
+    /// component is never an expiry instant.
+    mutating func setSubscriptionEndDate(_ date: Date?) {
+        subscriptionEndsAt = date.map { CodexSubscriptionDate.dayAnchor(for: $0) }
+    }
+}
+
+/// Date handling for the manually recorded Codex subscription end day.
+enum CodexSubscriptionDate {
+    /// Fixed public billing settings page referenced by OpenAI Help 9039756
+    /// ("Managing billing for ChatGPT and the API platform"). Opening it is a
+    /// user action in the default browser; QuotaHelm never reads billing data,
+    /// calls an account API, or stores credentials for it.
+    static let officialBillingURL = URL(string: "https://chatgpt.com/#settings/Billing")!
+
+    /// Anchors a picked day at local noon.
+    ///
+    /// A `Date` always carries a time, and a date picker may hand back the
+    /// current time of day. Noon keeps the calendar day stable under ordinary
+    /// timezone changes and makes it obvious that the stored instant is not a
+    /// midnight expiry boundary. It is a day anchor, not a claimed expiry time.
+    static func dayAnchor(for date: Date, calendar: Calendar = .current) -> Date {
+        let start = calendar.startOfDay(for: date)
+        return calendar.date(byAdding: .hour, value: 12, to: start) ?? start
+    }
+
+    /// `yyyy-MM-dd` in the supplied calendar, so display stays date-only and
+    /// never implies a time of day.
+    static func text(for date: Date, calendar: Calendar = .current) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    }
+
+    /// Whole-day comparison: the recorded day itself still counts as current;
+    /// only a later local day is past due. Comparing instants here would invent
+    /// a midnight expiry.
+    static func isPastDue(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        calendar.startOfDay(for: now) > calendar.startOfDay(for: date)
     }
 }
 

@@ -3,11 +3,13 @@ import Foundation
 final class CCSwitchImporter {
     private let cache: UsageCache
     private let rootKey: String
+    private let mirrorOf: UsageSource?
     private let pageSize = 500
 
-    init(cache: UsageCache, rootKey: String) {
+    init(cache: UsageCache, rootKey: String, mirrorOf: UsageSource? = nil) {
         self.cache = cache
         self.rootKey = rootKey
+        self.mirrorOf = mirrorOf
     }
 
     func refresh(directory: URL) async throws {
@@ -36,34 +38,40 @@ final class CCSwitchImporter {
     }
 
     func refresh(database: URL) async throws {
+        let source = mirrorOf ?? .ccSwitch
         guard database.pathExtension.lowercased() == "db" else {
-            throw UsageCoreError.unsupportedInput(.ccSwitch, database, "expected a CC Switch SQLite database")
+            throw UsageCoreError.unsupportedInput(source, database, "expected a CC Switch SQLite database")
         }
         let identity = try FileIdentity.read(database)
-        let childKey = StableKey.location(database, suffix: "child|ccSwitch")
-        try cache.activateChild(rootKey: rootKey, source: .ccSwitch, childKey: childKey)
+        let childKey = if mirrorOf != nil {
+            "cc-switch-mirror:" + StableKey.location(database, suffix: source.rawValue)
+        } else {
+            StableKey.location(database, suffix: "child|ccSwitch")
+        }
+        try cache.activateChild(rootKey: rootKey, source: source, childKey: childKey)
         let connection: SQLiteConnection
         do {
             connection = try SQLiteConnection.openReadOnly(at: database)
         } catch {
-            throw UsageCoreError.unreadableSQLite(.ccSwitch, database, String(describing: error))
+            throw UsageCoreError.unreadableSQLite(source, database, String(describing: error))
         }
 
         guard try connection.tableExists("proxy_request_logs") else {
             throw UsageCoreError.unsupportedSchema(
-                .ccSwitch,
+                source,
                 database,
                 "proxy_request_logs table does not exist"
             )
         }
         let columns = try connection.columns(in: "proxy_request_logs")
-        let required: Set<String> = [
+        var required: Set<String> = [
             "request_id", "provider_id", "app_type", "model",
             "input_tokens", "output_tokens", "created_at"
         ]
+        if mirrorOf != nil { required.formUnion(["data_source", "session_id"]) }
         guard required.isSubset(of: columns) else {
             throw UsageCoreError.unsupportedSchema(
-                .ccSwitch,
+                source,
                 database,
                 "proxy_request_logs is missing \(required.subtracting(columns).sorted().joined(separator: ", "))"
             )
@@ -72,7 +80,7 @@ final class CCSwitchImporter {
         let hasCacheWrite = columns.contains("cache_creation_tokens")
         if (hasCacheRead || hasCacheWrite) && !columns.contains("input_token_semantics") {
             throw UsageCoreError.unsupportedSchema(
-                .ccSwitch,
+                source,
                 database,
                 "cache counters exist without input_token_semantics"
             )
@@ -88,9 +96,20 @@ final class CCSwitchImporter {
             : "NULL"
         let latencyExpression = columns.contains("latency_ms") ? "latency_ms" : "NULL"
 
-        let locationKey = StableKey.location(database)
+        let mirrorFilter: String
+        switch mirrorOf {
+        case .openCode:
+            mirrorFilter = "AND app_type = 'opencode' AND data_source = 'opencode_session'"
+        case .antigravity:
+            mirrorFilter = "AND app_type = 'agy' AND data_source IN ('agy_session', 'proxy')"
+        default:
+            mirrorFilter = ""
+        }
+        let sessionExpression = mirrorOf == nil ? "NULL" : "session_id"
+        let locationKey = mirrorOf == nil ? StableKey.location(database) : childKey
         let previous = try cache.checkpoint(for: locationKey) ?? .empty
-        var cursor = previous.identity == identity.storageKey
+        let identityMatches = previous.identity == identity.storageKey
+        var cursor = identityMatches
             ? (Int64(previous.cursor) ?? 0)
             : 0
         var records: [NormalizedUsage] = []
@@ -112,9 +131,11 @@ final class CCSwitchImporter {
                     \(cacheWriteExpression),
                     \(semanticsExpression),
                     \(latencyExpression),
-                    created_at
+                    created_at,
+                    \(sessionExpression)
                 FROM proxy_request_logs
                 WHERE rowid > ?1
+                \(mirrorFilter)
                 ORDER BY rowid
                 LIMIT \(pageSize)
                 """
@@ -139,6 +160,16 @@ final class CCSwitchImporter {
                 let semantics = statement.optionalInt64(at: 10)
                 let latency = statement.optionalDouble(at: 11)
                 let createdAtRaw = statement.int64(at: 12)
+                let stableID: String
+                if let mirrorOf {
+                    guard let session = statement.string(at: 13),
+                          let mirroredID = Self.mirroredID(source: mirrorOf, requestID: requestID, session: session) else {
+                        continue
+                    }
+                    stableID = mirroredID
+                } else {
+                    stableID = "ccswitch:\(requestID)"
+                }
 
                 guard rawInput >= 0, output >= 0, createdAtRaw > 0 else {
                     malformed += 1
@@ -199,11 +230,11 @@ final class CCSwitchImporter {
                 }
                 records.append(
                     NormalizedUsage(
-                        source: .ccSwitch,
-                        stableID: "ccswitch:\(requestID)",
-                        provider: StableKey.bounded(providerID, fallback: "unknown"),
+                        source: source,
+                        stableID: stableID,
+                        provider: Self.providerLabel(providerID, mirrorOf: mirrorOf),
                         model: StableKey.bounded(
-                            requestModel.flatMap { $0.isEmpty ? nil : $0 } ?? model,
+                            mirrorOf == nil ? (requestModel.flatMap { $0.isEmpty ? nil : $0 } ?? model) : model,
                             fallback: "unknown"
                         ),
                         timestamp: Date(timeIntervalSince1970: createdSeconds),
@@ -230,14 +261,38 @@ final class CCSwitchImporter {
             state: "",
             diagnostic: malformed > 0 ? "malformed_rows=\(malformed)" : nil
         )
-        let batch = ImportBatch(records: records, checkpoint: checkpoint, malformedLines: malformed)
+        let batch = ImportBatch(
+            records: records, checkpoint: checkpoint, malformedLines: malformed,
+            replacesChild: !identityMatches && !previous.identity.isEmpty
+        )
         try cache.commit(
             batch: batch,
             locationKey: locationKey,
             rootKey: rootKey,
             childKey: childKey,
-            source: .ccSwitch
+            source: source
         )
+    }
+
+    /// Only mirror rows with the same stable request key as the direct reader.
+    /// Generic CC Switch proxy IDs cannot be matched to client sessions.
+    private static func mirroredID(source: UsageSource, requestID: String, session: String) -> String? {
+        guard !session.isEmpty else { return nil }
+        let prefix = (source == .antigravity ? "agy:" : "opencode_session:") + session + ":"
+        guard requestID.hasPrefix(prefix) else { return nil }
+        let suffix = requestID.dropFirst(prefix.count)
+        guard !suffix.isEmpty else { return nil }
+        if source == .antigravity {
+            guard let step = Int64(suffix), step >= 0, String(step) == suffix else { return nil }
+            return "agy:" + StableKey.hash("\(session)|step|\(step)")
+        }
+        return "opencode:\(suffix)"
+    }
+
+    private static func providerLabel(_ providerID: String, mirrorOf source: UsageSource?) -> String {
+        if source == .antigravity, providerID == "_agy_session" { return "google" }
+        if source == .openCode, providerID == "_opencode_session" { return "unknown" }
+        return StableKey.bounded(providerID, fallback: "unknown")
     }
 
     // Mirrors CC Switch's documented cache-inclusive app set. OpenCode imports use

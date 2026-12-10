@@ -1,6 +1,7 @@
 #!/bin/bash
 #
-# Builds "dist/QuotaHelm.app" with an ad-hoc signature.
+# Builds "dist/QuotaHelm.app" with an ad-hoc signature, or with the
+# installed Developer ID in AICOPILOT_SIGNING_IDENTITY when supplied.
 #
 # The script prefers `swift build -c release`. Some Command Line Tools
 # installations (including this machine at the time of writing) ship a broken
@@ -14,8 +15,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="QuotaHelm"
 EXECUTABLE_NAME="AICopilot"
 BUNDLE_ID="com.aicopilot.menubar"
-VERSION="0.2.0"
-BUILD_NUMBER="3"
+VERSION="0.2.9"
+BUILD_NUMBER="12"
 DIST="$ROOT/dist"
 STAGE="$DIST/.staging"
 APP="$DIST/$APP_NAME.app"
@@ -186,7 +187,12 @@ plutil -lint "$STAGE/Contents/Info.plist" >/dev/null
 # rejects. Marking the build artifacts as ignored by the provider stops the
 # re-stamping; the app keeps only provenance/ignore attributes.
 /usr/bin/xattr -w "com.apple.fileprovider.ignore#P" "1" "$STAGE" 2>/dev/null || true
-/usr/bin/codesign --force --deep --sign - --identifier "$BUNDLE_ID" --timestamp=none "$STAGE"
+if [[ -n "${AICOPILOT_SIGNING_IDENTITY:-}" ]]; then
+    /usr/bin/codesign --force --sign "$AICOPILOT_SIGNING_IDENTITY" \
+        --identifier "$BUNDLE_ID" --options runtime --timestamp "$STAGE"
+else
+    /usr/bin/codesign --force --sign - --identifier "$BUNDLE_ID" --timestamp=none "$STAGE"
+fi
 /usr/bin/codesign --verify --strict --deep "$STAGE"
 
 rm -rf "$APP"

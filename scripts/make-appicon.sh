@@ -45,8 +45,10 @@ cp "$SWIFT_SOURCE" "$TMP/BrandIcon.swift"
 cp "$DRIVER" "$TMP/main.swift"
 
 TARGET="$(uname -m)-apple-macos13.0"
+mkdir -p "$TMP/module-cache"
 note "Compiling icon generator…"
 xcrun swiftc -O -swift-version 5 -target "$TARGET" -sdk "$SDK" \
+    -module-cache-path "$TMP/module-cache" \
     "$TMP/BrandIcon.swift" "$TMP/main.swift" \
     -o "$TMP/iconmaker" -framework AppKit
 

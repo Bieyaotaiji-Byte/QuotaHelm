@@ -2,6 +2,64 @@ import AppKit
 import Combine
 import SwiftUI
 
+/// Pure cadence rules for the background quota loop. The loop itself only
+/// sleeps, invokes the engine's non-manual path, and re-enters here; keeping
+/// the arithmetic separate makes the period testable without a real clock.
+struct QuotaRefreshSchedule {
+    enum Trigger {
+        /// Cold launch. Cache is already on screen; wait for login/window setup.
+        case launch
+        /// The machine just woke. Give the network a moment, then coalesce.
+        case wake
+        /// The user changed `refreshIntervalMinutes`.
+        case intervalChange
+        /// A check (or a run that followed it) just completed.
+        case afterCheck
+    }
+
+    /// Short enough to feel automatic, long enough that launch stays cache-first.
+    static let launchDelay: TimeInterval = 2
+    /// One settle window after wake; never a burst of per-target retries.
+    static let wakeSettleDelay: TimeInterval = 2
+    /// Collapses rapid settings edits into one rescheduled check.
+    static let coalesceDelay: TimeInterval = 0.25
+
+    /// Next time the loop may call `QuotaEngine.panelDidOpen()`.
+    ///
+    /// Both anchors matter: a check that found everything in backoff must not
+    /// spin, and a run that took longer than the interval must not be followed
+    /// immediately by another check. Taking the later of the two enforces
+    /// "one interval after the check" and "one interval after the finish".
+    static func nextDeadline(
+        trigger: Trigger,
+        now: Date,
+        interval: TimeInterval,
+        lastCheckAt: Date?,
+        lastFinishedAt: Date?
+    ) -> Date {
+        let interval = max(1, interval)
+        let anchor = [lastCheckAt, lastFinishedAt]
+            .compactMap { $0?.addingTimeInterval(interval) }
+            .max()
+
+        switch trigger {
+        case .launch:
+            return now.addingTimeInterval(launchDelay)
+        case .wake:
+            guard let anchor, anchor > now else {
+                return now.addingTimeInterval(wakeSettleDelay)
+            }
+            return anchor
+        case .intervalChange:
+            guard let anchor else { return now.addingTimeInterval(launchDelay) }
+            return max(anchor, now.addingTimeInterval(coalesceDelay))
+        case .afterCheck:
+            guard let anchor else { return now.addingTimeInterval(interval) }
+            return max(anchor, now.addingTimeInterval(coalesceDelay))
+        }
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
@@ -12,15 +70,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     private var glyphSignature = ""
     private var statusExpiryTask: Task<Void, Never>?
     private var statusExpiryAt: Date?
-    /// One authorized refresh loop, started only after the first user-visible
-    /// panel open has run the existing local permission probe.
+    /// The single background refresh loop. It starts at launch, after a short
+    /// settle delay, without opening an interactive surface.
     private var quotaRefreshTask: Task<Void, Never>?
+    /// Invalidates a cancelled loop's late `defer` before it can clear a newer
+    /// loop handle.
+    private var quotaRefreshLoopToken = 0
+    /// When the loop last attempted the non-manual path, even if the engine
+    /// found no target due. This is the anti-spin anchor.
+    private var lastQuotaRefreshCheckAt: Date?
     /// When the last quota run actually finished. The background loop uses it
     /// so a slow batch cannot make itself miss the strict freshness window.
     private var lastQuotaRefreshFinishedAt: Date?
+    /// Absolute deadline for the next check. Wake and interval changes replace
+    /// it and interrupt the current sleep.
+    private var nextQuotaRefreshAt: Date?
+    private var scheduledRefreshInterval: TimeInterval?
+    private var isSystemSleeping = false
     private var wasQuotaRefreshing = false
     private let visibility = BrandPanelVisibility()
     private let model = AppModel()
+    private let updates = AppUpdateChecker()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -28,13 +98,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         configureStatusItem()
         configureActions()
         observeQuota()
+        observeSystemWake()
+        // Cache-only first paint: `AppModel`/`QuotaEngine` already restored
+        // persisted numbers, so the menu bar is populated before any request.
         refreshStatusItem(force: true)
+        startBackgroundQuotaRefreshIfNeeded()
+        let environment = ProcessInfo.processInfo.environment
+        if environment["AICOPILOT_VERIFY"] != "1", environment["AICOPILOT_DEMO"] != "1" {
+            updates.start()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         statusExpiryTask?.cancel()
+        quotaRefreshLoopToken &+= 1
         quotaRefreshTask?.cancel()
         quotaRefreshTask = nil
+        nextQuotaRefreshAt = nil
+        subscriptions.removeAll()
+        updates.stop()
         model.quota.stop()
         model.usage.stop()
         model.settingsStore.save()
@@ -49,8 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
     func popoverDidShow(_ notification: Notification) {
         visibility.isVisible = true
         // Staleness is time based. Re-evaluate the glyph and the menu summary
-        // as soon as the panel appears; the authorized background loop is
-        // started by `togglePanel` after the initial permission probe.
+        // as soon as the panel appears. The background loop is already running
+        // from launch and does not depend on this event.
         refreshStatusItem(force: true)
 
         escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -78,8 +160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             NSEvent.removeMonitor(escapeMonitor)
             self.escapeMonitor = nil
         }
-        // The authorized background loop (if any) keeps the menu-bar number
-        // current; the next open still refreshes immediately.
+        // The launch loop keeps the menu-bar number current; the next open
+        // still refreshes immediately through the panel path.
     }
 
     // MARK: Status item
@@ -106,8 +188,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
 
     /// Recomputes the status item from real engine state. Publisher driven:
     /// the percentage is refreshed the moment a quota read lands. The only
-    /// cadence is the user-authorized background refresh started after the
-    /// first panel open, and it produces the same publisher events.
+    /// cadence is the launch-time background loop, and it produces the same
+    /// publisher events.
     private func refreshStatusItem(force: Bool = false) {
         let now = Date()
         let settings = model.settingsStore.settings
@@ -161,10 +243,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             .store(in: &subscriptions)
 
         // Refresh interval changes can make a reading stale without any quota
-        // event, so the settings store is observed too.
+        // event, so the settings store is observed too. The cadence is
+        // rescheduled only when the effective interval actually changed.
         model.settingsStore.objectWillChange
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.refreshStatusItem() }
+            .sink { [weak self] in
+                guard let self else { return }
+                self.refreshStatusItem()
+                // objectWillChange fires just before the property is written.
+                DispatchQueue.main.async { [weak self] in
+                    self?.refreshIntervalDidChange()
+                }
+            }
             .store(in: &subscriptions)
 
         // Remember when a real run ended, not when it was requested. The
@@ -179,42 +269,138 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
                 // the property may already be true again by delivery time.
                 if self.wasQuotaRefreshing, !isRefreshing, !self.model.quota.isRefreshing {
                     self.lastQuotaRefreshFinishedAt = Date()
+                    if !self.isSystemSleeping {
+                        self.rescheduleQuotaRefresh(trigger: .afterCheck)
+                    }
                 }
                 self.wasQuotaRefreshing = isRefreshing
             }
             .store(in: &subscriptions)
     }
 
-    /// Starts the single authorized background refresh loop. Authorization is
-    /// the first user-open of the panel: that path has already run the existing
-    /// local permission probe and its non-manual quota refresh. This loop only
-    /// repeats `QuotaEngine.panelDidOpen()` without repeating account discovery
-    /// or scanning local usage. Requests use the accounts already configured.
+    /// Sleep/wake is observed so a long suspend cannot leave a stale timer that
+    /// fires immediately, and a wake cannot fan out per-target retries. Both
+    /// paths coalesce into one recomputed deadline.
+    private func observeSystemWake() {
+        let center = NSWorkspace.shared.notificationCenter
+        center.publisher(for: NSWorkspace.willSleepNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.suspendQuotaRefreshForSleep() }
+            .store(in: &subscriptions)
+        center.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.resumeQuotaRefreshAfterWake() }
+            .store(in: &subscriptions)
+    }
+
+    /// Starts the single background refresh loop at launch. The first check is
+    /// deliberately delayed so the window server, login session, and credential
+    /// helpers can settle while the menu bar and panel already show persisted
+    /// cache. The background path checks bound credentials silently, including
+    /// cold launches with only OpenCode Go configured. It never scans usage or
+    /// discovers accounts.
     ///
     /// The engine keeps ownership of the safety rules: per-target TTL,
-    /// exponential backoff, and 429 Retry-After all still apply. Unconfigured,
-    /// disabled, and snapshot-only setups never enter the queue, and stopping
-    /// the app cancels the loop below.
+    /// single-flight coalescing, exponential backoff, and 429 Retry-After all
+    /// still apply. Unconfigured, disabled, and snapshot-only setups never enter
+    /// the queue, and stopping the app cancels the loop.
     private func startBackgroundQuotaRefreshIfNeeded() {
-        guard quotaRefreshTask == nil else { return }
-        quotaRefreshTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                let interval = self.model.settingsStore.settings.refreshInterval
-                guard await self.backgroundSleep(interval) else { return }
+        guard !isSystemSleeping else { return }
+        let interval = model.settingsStore.settings.refreshInterval
+        scheduledRefreshInterval = interval
+        if nextQuotaRefreshAt == nil {
+            nextQuotaRefreshAt = QuotaRefreshSchedule.nextDeadline(
+                trigger: .launch,
+                now: Date(),
+                interval: interval,
+                lastCheckAt: lastQuotaRefreshCheckAt,
+                lastFinishedAt: lastQuotaRefreshFinishedAt
+            )
+        }
+        launchQuotaRefreshLoopIfNeeded()
+    }
 
-                // The last run may have finished after this loop's clock. Wait
-                // out the remainder so every target is genuinely due instead
-                // of being skipped by the strict freshness window.
-                if let finished = self.lastQuotaRefreshFinishedAt {
-                    let remaining = interval - Date().timeIntervalSince(finished)
-                    if remaining > 0, !(await self.backgroundSleep(remaining)) { return }
-                }
-                guard !Task.isCancelled else { return }
-                guard self.model.quota.hasConfiguredTargets else { continue }
-                self.model.quota.panelDidOpen()
+    private func launchQuotaRefreshLoopIfNeeded() {
+        guard quotaRefreshTask == nil else { return }
+        quotaRefreshLoopToken &+= 1
+        let token = quotaRefreshLoopToken
+        quotaRefreshTask = Task { [weak self] in
+            await self?.runBackgroundQuotaRefresh(token: token)
+        }
+    }
+
+    private func runBackgroundQuotaRefresh(token: Int) async {
+        defer {
+            // A cancelled loop must not clear the handle of the loop that
+            // replaced it.
+            if quotaRefreshLoopToken == token {
+                quotaRefreshTask = nil
             }
         }
+
+        while !Task.isCancelled, quotaRefreshLoopToken == token {
+            guard let deadline = nextQuotaRefreshAt else { return }
+            let delay = deadline.timeIntervalSinceNow
+            if delay > 0, !(await backgroundSleep(delay)) { return }
+            guard !Task.isCancelled, quotaRefreshLoopToken == token else { return }
+
+            nextQuotaRefreshAt = nil
+            let now = Date()
+            // Advance the anti-spin anchor even when nothing is due. A target
+            // in 429/backoff must not turn a no-op check into a busy loop.
+            lastQuotaRefreshCheckAt = now
+            model.refreshQuotaInBackground()
+
+            let interval = model.settingsStore.settings.refreshInterval
+            scheduledRefreshInterval = interval
+            nextQuotaRefreshAt = QuotaRefreshSchedule.nextDeadline(
+                trigger: .afterCheck,
+                now: now,
+                interval: interval,
+                lastCheckAt: lastQuotaRefreshCheckAt,
+                lastFinishedAt: lastQuotaRefreshFinishedAt
+            )
+        }
+    }
+
+    /// Replaces the pending deadline and interrupts any active sleep. Used by a
+    /// finished run, a refresh-interval edit, and wake.
+    private func rescheduleQuotaRefresh(trigger: QuotaRefreshSchedule.Trigger) {
+        guard !isSystemSleeping else {
+            nextQuotaRefreshAt = nil
+            return
+        }
+        let interval = model.settingsStore.settings.refreshInterval
+        scheduledRefreshInterval = interval
+        nextQuotaRefreshAt = QuotaRefreshSchedule.nextDeadline(
+            trigger: trigger,
+            now: Date(),
+            interval: interval,
+            lastCheckAt: lastQuotaRefreshCheckAt,
+            lastFinishedAt: lastQuotaRefreshFinishedAt
+        )
+        quotaRefreshTask?.cancel()
+        quotaRefreshTask = nil
+        launchQuotaRefreshLoopIfNeeded()
+    }
+
+    private func refreshIntervalDidChange() {
+        let interval = model.settingsStore.settings.refreshInterval
+        guard interval != scheduledRefreshInterval else { return }
+        scheduledRefreshInterval = interval
+        rescheduleQuotaRefresh(trigger: .intervalChange)
+    }
+
+    private func suspendQuotaRefreshForSleep() {
+        isSystemSleeping = true
+        quotaRefreshTask?.cancel()
+        quotaRefreshTask = nil
+        nextQuotaRefreshAt = nil
+    }
+
+    private func resumeQuotaRefreshAfterWake() {
+        isSystemSleeping = false
+        rescheduleQuotaRefresh(trigger: .wake)
     }
 
     /// Cooperative sleep. Returns false when the task was cancelled.
@@ -266,8 +452,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         let panel = panelIfNeeded()
         panel.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        // This is the existing local permission probe plus the non-manual
-        // initial refresh. Only after it has run may the background loop start.
+        // The panel path keeps its existing local key-status probe and its
+        // immediate non-manual refresh. The launch loop is already running;
+        // this only recovers a loop that was not started (for example, if the
+        // panel opened before launch setup finished).
         model.panelDidOpen()
         startBackgroundQuotaRefreshIfNeeded()
         NSApp.activate(ignoringOtherApps: true)
@@ -288,7 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         if let popover {
             return popover
         }
-        let root = PopoverRootView()
+        let root = PopoverRootView(updates: updates)
             .environmentObject(model)
             .environmentObject(model.settingsStore)
             .environmentObject(model.quota)
@@ -314,6 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
             menu.addItem(withTitle: "显示最低剩余额度", action: #selector(menuClearQuotaFocus), keyEquivalent: "")
         }
         menu.addItem(withTitle: "设置…", action: #selector(menuOpenSettings), keyEquivalent: "")
+        menu.addItem(withTitle: "检查更新…", action: #selector(menuCheckForUpdates), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 QuotaHelm", action: #selector(menuQuit), keyEquivalent: "")
         for item in menu.items {
@@ -336,6 +525,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         showSettings()
     }
 
+    @objc private func menuCheckForUpdates() {
+        showSettings()
+        updates.checkNow()
+    }
+
     @objc private func menuClearQuotaFocus() {
         model.settingsStore.settings.quotaFocus = nil
     }
@@ -348,7 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSW
         closePanel()
         model.settingsWillOpen()
         if settingsWindow == nil {
-            let root = SettingsView()
+            let root = SettingsView(updates: updates)
                 .environmentObject(model)
                 .environmentObject(model.settingsStore)
                 .environmentObject(model.quota)

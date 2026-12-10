@@ -19,6 +19,20 @@ enum PanelTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// What the settings row needs to know about one Keychain-backed account.
+/// The secret itself never leaves `AppModel`.
+enum OpenCodeKeyAccess: Equatable {
+    /// The source is not a Keychain item.
+    case notKeychain
+    /// No read has succeeded yet; an explicit read is available.
+    case notCached
+    /// The key is in this process's memory and refresh can use it silently.
+    case cached
+    /// A silent read was refused. Nothing but an explicit user action may try
+    /// again, so a refresh can never raise an authorization dialog.
+    case unlockRequired(OSStatus)
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     let settingsStore: SettingsStore
@@ -31,12 +45,28 @@ final class AppModel: ObservableObject {
     /// Per-Keychain-item existence status. Attributes only; the secret is never
     /// fetched here.
     @Published private(set) var keychainStatuses: [KeychainReference: OpenCodeKeyStatus] = [:]
+    /// Keychain items whose silent read was refused and that now need an
+    /// explicit, user-initiated read. Published so the settings row can offer
+    /// the action without polling the Keychain itself.
+    @Published private(set) var keychainUnlockRequired: Set<KeychainReference> = []
 
     var closePanel: (() -> Void)?
     var openSettings: (() -> Void)?
     var quit: (() -> Void)?
 
     private let probe: AccountCredentialProbe
+    private let keychain: KeychainAccess
+    /// Secrets read successfully in this process. Never persisted or logged.
+    /// Saving seeds the entry because the user just typed the key; an explicit
+    /// unlock seeds it after the system dialog; a silent read seeds it only
+    /// when macOS already trusted this binary.
+    private var authorizedKeys: [KeychainReference: String] = [:]
+    /// Sticky denial. Until save, remove, rebind, or an explicit unlock, routine
+    /// reads fail closed without touching Security.framework again.
+    private var keychainDenials: [KeychainReference: OSStatus] = [:]
+    /// Invalidates an explicit unlock that was still waiting for the system
+    /// dialog when the key was saved, cleared, or rebound.
+    private var keychainEpochs: [KeychainReference: Int] = [:]
     private let generationStore: OpenCodeKeyGenerationStore
     /// Minimum spacing between on-demand synchronization ticks while the usage
     /// surface is visible. `UsageEngine.tabDidAppear()` still applies its own
@@ -50,12 +80,13 @@ final class AppModel: ObservableObject {
         discovery: AccountDiscoveryController? = nil,
         usageSourceDiscovery: UsageSourceDiscovery = UsageSourceDiscovery(),
         probe: AccountCredentialProbe = .live,
+        keychain: KeychainAccess = .live,
         generationStore: OpenCodeKeyGenerationStore? = nil,
         usageSyncInterval: TimeInterval = 60
     ) {
         let store = settingsStore ?? SettingsStore()
         let quotaEngine = quota ?? QuotaEngine()
-        let usageEngine = usage ?? UsageEngine()
+        let usageEngine = usage ?? UsageEngine(findCCSwitchUsageDatabase: usageSourceDiscovery.ccSwitchUsageDatabase)
 
         self.settingsStore = store
         self.quota = quotaEngine
@@ -63,6 +94,7 @@ final class AppModel: ObservableObject {
         self.discovery = discovery ?? AccountDiscoveryController()
         self.usageSourceDiscovery = usageSourceDiscovery
         self.probe = probe
+        self.keychain = keychain
         self.generationStore = generationStore ?? OpenCodeKeyGenerationStore()
         self.usageSyncInterval = min(3_600, max(0.01, usageSyncInterval))
 
@@ -70,7 +102,8 @@ final class AppModel: ObservableObject {
             self?.lookupOpenCodeKey(for: account) ?? .notSaved
         }
 
-        // No Keychain access and no network before the user opens a surface.
+        // Present the cache synchronously. The runtime schedules background
+        // refresh after launch, independently of opening the panel.
         quotaEngine.update(settings: store.settings, openCodeKeys: [:])
         usageEngine.update(settings: store.settings)
         store.onChange = { [weak self] in
@@ -79,6 +112,13 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: - Panel lifecycle
+
+    func refreshQuotaInBackground() {
+        // Read only metadata for bound items that need a status. Refreshes
+        // reuse the process cache for keys and never present authorization UI.
+        probeOpenCodeKeys(adoptLegacy: false)
+        quota.panelDidOpen()
+    }
 
     func panelDidOpen() {
         probeOpenCodeKeys()
@@ -217,9 +257,10 @@ final class AppModel: ObservableObject {
 
         let accountID = UUID()
         let reference = KeychainStore.reference(for: accountID)
-        try KeychainStore.save(trimmed, to: reference)
+        try keychain.save(trimmed, reference)
         generationStore.rotate(accountID: accountID)
         keychainStatuses[reference] = .saved
+        rememberAuthorizedKey(trimmed, for: reference)
 
         var settings = settingsStore.settings
         settings.openCodeGoAccounts.append(
@@ -329,6 +370,13 @@ final class AppModel: ObservableObject {
             throw AccountActionError.sourceUnreadable
         }
 
+        if let oldReference = settingsStore.settings.openCodeGoAccounts[index].keySource.keychainReference {
+            // Rebind invalidates the in-memory authorization immediately. The
+            // item itself is preserved; only this account stops using it.
+            forgetAuthorizedKey(oldReference)
+            keychainStatuses.removeValue(forKey: oldReference)
+        }
+
         var settings = settingsStore.settings
         settings.openCodeGoAccounts[index].keySource = .file(path: path)
         settings.openCodeGoAccounts[index].credentialID = row
@@ -350,9 +398,12 @@ final class AppModel: ObservableObject {
         }
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw AccountActionError.emptyKey }
-        try KeychainStore.save(trimmed, to: reference)
+        try keychain.save(trimmed, reference)
         generationStore.rotate(accountID: accountID)
         keychainStatuses[reference] = .saved
+        // The user typed this value, so it is already authorized. Seeding the
+        // cache also discards an unlock that may still be waiting on a dialog.
+        rememberAuthorizedKey(trimmed, for: reference)
         quota.clearOpenCodeGoCache(accountID: accountID)
         syncQuotaKeyState()
     }
@@ -360,9 +411,10 @@ final class AppModel: ObservableObject {
     func clearOpenCodeKey(accountID: UUID) throws {
         guard let account = settingsStore.settings.openCodeAccount(id: accountID),
               let reference = account.keySource.keychainReference else { return }
-        try KeychainStore.delete(reference)
+        try keychain.delete(reference)
         generationStore.rotate(accountID: accountID)
         keychainStatuses[reference] = .notSaved
+        forgetAuthorizedKey(reference)
         quota.clearOpenCodeGoCache(accountID: accountID)
         syncQuotaKeyState()
     }
@@ -372,7 +424,8 @@ final class AppModel: ObservableObject {
     func removeOpenCodeAccount(id: UUID) throws {
         guard let account = settingsStore.settings.openCodeAccount(id: id) else { return }
         if let reference = account.keySource.keychainReference {
-            try KeychainStore.delete(reference)
+            try keychain.delete(reference)
+            forgetAuthorizedKey(reference)
             keychainStatuses.removeValue(forKey: reference)
         }
         generationStore.forget(accountID: id)
@@ -391,10 +444,32 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Resolves the key for one refresh. Keychain access here is silent by
+    /// construction: the process cache is consulted first, a previous denial
+    /// fails closed, and the only Security.framework read is the
+    /// interaction-disabled one. It can never raise the macOS ACL dialog.
     func lookupOpenCodeKey(for account: OpenCodeGoAccount) -> OpenCodeKeyLookup {
         switch account.keySource {
         case let .keychain(reference):
-            return KeychainStore.lookup(reference)
+            if let key = authorizedKeys[reference] {
+                return .found(key)
+            }
+            if let denied = keychainDenials[reference] {
+                return .accessDenied(denied)
+            }
+            switch keychain.lookupSilently(reference) {
+            case let .found(key):
+                rememberAuthorizedKey(key, for: reference)
+                return .found(key)
+            case .notSaved:
+                return classifyMissingKeychainData(reference)
+            case let .accessDenied(status):
+                rememberDeniedKey(reference, status: status)
+                return .accessDenied(status)
+            case let .unreadable(status):
+                rememberDeniedKey(reference, status: status)
+                return .unreadable(status)
+            }
         case let .file(path):
             guard probe.fileIdentity(path) != nil else { return .notSaved }
             // An old whole-database binding has no row identity. Reading it
@@ -416,10 +491,113 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Existence-only probe. Never reads a secret, never touches a file's
-    /// contents, and is only run when a user-visible surface opens.
-    func probeOpenCodeKeys() {
-        adoptUnownedLegacyKeyIfNeeded()
+    /// What the settings row should offer for this account.
+    func keyAccess(for account: OpenCodeGoAccount) -> OpenCodeKeyAccess {
+        guard let reference = account.keySource.keychainReference else {
+            return .notKeychain
+        }
+        if authorizedKeys[reference] != nil { return .cached }
+        if let denied = keychainDenials[reference] {
+            return .unlockRequired(denied)
+        }
+        return .notCached
+    }
+
+    /// The only path allowed to show a Keychain dialog. It runs on a detached
+    /// task so the system prompt cannot block the main actor, and it caches the
+    /// key only if the account still points at the same item.
+    ///
+    /// An explicit unlock is also a user action, so a success may immediately
+    /// refresh the account (a server 429 cool-down still wins).
+    func unlockOpenCodeKey(accountID: UUID) async throws {
+        guard let account = settingsStore.settings.openCodeAccount(id: accountID),
+              let reference = account.keySource.keychainReference else {
+            throw AccountActionError.sourceUnreadable
+        }
+
+        let epoch = keychainEpochs[reference, default: 0]
+        let access = keychain
+        let outcome = await Task.detached(priority: .userInitiated) {
+            access.lookupAllowingInteraction(reference)
+        }.value
+
+        // A save, clear, remove, or rebind while the dialog was up wins.
+        guard settingsStore.settings.openCodeAccount(id: accountID)?.keySource.keychainReference == reference,
+              keychainEpochs[reference, default: 0] == epoch else {
+            return
+        }
+
+        switch outcome {
+        case let .found(key):
+            keychainStatuses[reference] = .saved
+            rememberAuthorizedKey(key, for: reference)
+            syncQuotaKeyState()
+            quota.refresh(targetID: QuotaEngine.openCodeTargetID(accountID))
+        case .notSaved:
+            switch classifyMissingKeychainData(reference) {
+            case .notSaved:
+                syncQuotaKeyState()
+                throw KeychainStore.KeychainError.notSaved
+            case let .accessDenied(status), let .unreadable(status):
+                throw KeychainStore.KeychainError.failed(status)
+            case .found:
+                return
+            }
+        case let .accessDenied(status):
+            rememberDeniedKey(reference, status: status)
+            throw KeychainStore.KeychainError.failed(status)
+        case let .unreadable(status):
+            rememberDeniedKey(reference, status: status)
+            throw KeychainStore.KeychainError.failed(status)
+        }
+    }
+
+    private func rememberAuthorizedKey(_ key: String, for reference: KeychainReference) {
+        authorizedKeys[reference] = key
+        keychainDenials.removeValue(forKey: reference)
+        keychainUnlockRequired.remove(reference)
+        // Any unlock still waiting on a dialog is now stale.
+        keychainEpochs[reference, default: 0] &+= 1
+    }
+
+    private func rememberDeniedKey(_ reference: KeychainReference, status: OSStatus) {
+        keychainDenials[reference] = status
+        keychainUnlockRequired.insert(reference)
+    }
+
+    private func forgetAuthorizedKey(_ reference: KeychainReference) {
+        authorizedKeys.removeValue(forKey: reference)
+        keychainDenials.removeValue(forKey: reference)
+        keychainUnlockRequired.remove(reference)
+        keychainEpochs[reference, default: 0] &+= 1
+    }
+
+    /// Legacy Keychain data searches can return item-not-found when the
+    /// current code identity cannot access the value. Only the attributes
+    /// search can confirm that the bound item is actually absent.
+    private func classifyMissingKeychainData(_ reference: KeychainReference) -> OpenCodeKeyLookup {
+        switch probe.keychainStatus(reference) {
+        case .notSaved:
+            forgetAuthorizedKey(reference)
+            keychainStatuses[reference] = .notSaved
+            return .notSaved
+        case let .unreadable(status):
+            rememberDeniedKey(reference, status: status)
+            return .unreadable(status)
+        case let .accessDenied(status):
+            rememberDeniedKey(reference, status: status)
+            return .accessDenied(status)
+        case .notChecked, .saved:
+            let status = errSecInteractionNotAllowed
+            rememberDeniedKey(reference, status: status)
+            return .accessDenied(status)
+        }
+    }
+
+    /// Existence-only probe. Background checks skip legacy adoption and reuse
+    /// verified metadata. Only a visible surface rechecks saved entries.
+    func probeOpenCodeKeys(adoptLegacy: Bool = true) {
+        if adoptLegacy { adoptUnownedLegacyKeyIfNeeded() }
 
         var statuses: [KeychainReference: OpenCodeKeyStatus] = [:]
         if let legacy = keychainStatuses[KeychainStore.legacyReference] {
@@ -427,7 +605,26 @@ final class AppModel: ObservableObject {
         }
         for account in settingsStore.settings.openCodeGoAccounts {
             guard let reference = account.keySource.keychainReference else { continue }
-            statuses[reference] = probe.keychainStatus(reference)
+            if !adoptLegacy {
+                guard account.enabled else { continue }
+                if keychainStatuses[reference] == .saved {
+                    statuses[reference] = .saved
+                    continue
+                }
+            }
+            let status = probe.keychainStatus(reference)
+            // A locked Keychain or an in-progress explicit authorization is
+            // transient. Keep a previously verified binding and its quotas.
+            if status.isWarning, keychainStatuses[reference] == .saved {
+                statuses[reference] = .saved
+                continue
+            }
+            statuses[reference] = status
+            if status == .notSaved {
+                // The item is gone. A cached secret must not outlive it, and a
+                // stale denial must not hide a later re-save.
+                forgetAuthorizedKey(reference)
+            }
         }
         keychainStatuses = statuses
         syncQuotaKeyState()
@@ -444,6 +641,9 @@ final class AppModel: ObservableObject {
 
         let status = probe.keychainStatus(KeychainStore.legacyReference)
         keychainStatuses[KeychainStore.legacyReference] = status
+        if status == .notSaved {
+            forgetAuthorizedKey(KeychainStore.legacyReference)
+        }
 
         var settings = settingsStore.settings
         switch status {
@@ -476,14 +676,12 @@ final class AppModel: ObservableObject {
                 switch keychainStatuses[reference] ?? .notChecked {
                 case .notChecked:
                     result[account.id] = .notChecked
-                case .saved:
+                case .saved, .accessDenied, .unreadable:
+                    // Keep the account generation intact for temporary access
+                    // failures. A silent read still controls whether it can query.
                     result[account.id] = .available(generation: generationStore.generation(for: account.id))
                 case .notSaved:
                     result[account.id] = .missing
-                case .accessDenied:
-                    result[account.id] = .accessDenied
-                case .unreadable:
-                    result[account.id] = .unreadable
                 }
             case let .file(path):
                 guard let identity = probe.fileIdentity(path) else {

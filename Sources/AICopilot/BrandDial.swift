@@ -28,8 +28,8 @@ extension View {
 // MARK: - Panel metrics
 
 enum BrandPanelMetrics {
-    static let width: CGFloat = 408
-    static let height: CGFloat = 520
+    static let width: CGFloat = 476
+    static let height: CGFloat = 664
 }
 
 /// Popover visibility, driven by `NSPopoverDelegate`. Motion that is only

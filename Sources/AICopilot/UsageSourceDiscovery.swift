@@ -36,6 +36,12 @@ struct UsageSourceDiscovery: Sendable {
         self.environment = environment
     }
 
+    func ccSwitchUsageDatabase() -> URL? {
+        let directory = home.appendingPathComponent(".cc-switch", isDirectory: true)
+        guard let root = ownedDirectory(directory) else { return nil }
+        return ownedRegularFile(root.appendingPathComponent("cc-switch.db"), within: root)
+    }
+
     /// Returns at most one concrete path per source, in `UsageSource.allCases`
     /// order. Missing, unreadable, or schema-incompatible sources are skipped.
     func discover() -> [Candidate] {

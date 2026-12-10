@@ -153,7 +153,8 @@ private final class CodexAppServerSession: @unchecked Sendable {
 
         return CodexQuotaSnapshot(
             windows: try Self.mapLimits(limits),
-            resetCredits: Self.mapResetCredits(limitsResult)
+            resetCredits: Self.mapResetCredits(limitsResult),
+            plan: Self.resolvePlan(accountResult: accountResult, limitsResult: limitsResult)
         )
     }
 
@@ -358,6 +359,73 @@ private final class CodexAppServerSession: @unchecked Sendable {
             }
         }
         return windows
+    }
+
+    /// Resolves the subscription tier from the two responses already fetched by
+    /// this read. The canonical `codex` or legacy `rateLimits` pool wins when it
+    /// carries a recognized value; otherwise the account snapshot fills the gap.
+    /// No other quota bucket is consulted and no extra request is made.
+    ///
+    /// Every branch is deliberately forgiving: a missing, null, wrong-typed, or
+    /// unrecognized `planType` only leaves `plan` as `nil`. It never fails the
+    /// quota read.
+    private static func resolvePlan(accountResult: Any, limitsResult: Any) -> CodexPlan? {
+        canonicalRateLimitPlan(limitsResult) ?? accountPlan(accountResult)
+    }
+
+    private static func canonicalRateLimitPlan(_ result: Any) -> CodexPlan? {
+        guard let payload = result as? [String: Any] else { return nil }
+
+        if let buckets = payload["rateLimitsByLimitId"] as? [String: Any],
+           let snapshot = canonicalCodexSnapshot(in: buckets),
+           let plan = planType(in: snapshot) {
+            return plan
+        }
+
+        // The legacy field is the historical single-bucket mirror of the
+        // canonical codex pool, so it is a valid fallback when the multi-bucket
+        // view is absent or omits an explicit tier.
+        guard let legacy = payload["rateLimits"] as? [String: Any] else { return nil }
+        return planType(in: legacy)
+    }
+
+    private static func accountPlan(_ result: Any) -> CodexPlan? {
+        guard let payload = result as? [String: Any],
+              let account = payload["account"] as? [String: Any] else {
+            return nil
+        }
+        // Only `planType` is read. E-mail, workspace names, account IDs, and
+        // other account metadata stay inside this local dictionary and are
+        // never copied into the snapshot or persisted.
+        return planType(in: account)
+    }
+
+    private static func planType(in object: [String: Any]) -> CodexPlan? {
+        guard let raw = object["planType"] as? String else { return nil }
+        return CodexPlan(wireValue: raw)
+    }
+
+    /// Finds the canonical codex pool. Other buckets such as `codex_spark` may
+    /// carry their own plan metadata and must never be used to infer the
+    /// account's subscription.
+    private static func canonicalCodexSnapshot(
+        in buckets: [String: Any]
+    ) -> [String: Any]? {
+        let keys = buckets.keys.sorted()
+        if let key = keys.first(where: {
+            $0.caseInsensitiveCompare("codex") == .orderedSame
+        }), let snapshot = buckets[key] as? [String: Any] {
+            return snapshot
+        }
+        for key in keys {
+            guard let snapshot = buckets[key] as? [String: Any],
+                  let identifier = snapshot["limitId"] as? String,
+                  identifier.caseInsensitiveCompare("codex") == .orderedSame else {
+                continue
+            }
+            return snapshot
+        }
+        return nil
     }
 
     private static func mapResetCredits(_ result: Any) -> CodexResetCredits? {

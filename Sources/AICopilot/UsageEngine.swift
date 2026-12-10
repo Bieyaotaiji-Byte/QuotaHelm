@@ -252,9 +252,11 @@ final class UsageEngine: ObservableObject {
 
     private let storeFactory: () -> any UsageScanningStore
     private let calendar: Calendar
+    private let findCCSwitchUsageDatabase: () -> URL?
     private var store: (any UsageScanningStore)?
     private var settings = AppSettings()
     private var configuredPaths: [UsageSource: String] = [:]
+    private var ccSwitchMirrors: [UsageLocation] = []
     private var configurationSignature = ""
     private var activeScan: ActiveScan?
     private var dailyTask: Task<Void, Never>?
@@ -274,10 +276,12 @@ final class UsageEngine: ObservableObject {
         storeFactory: @escaping () -> any UsageScanningStore = {
             UsageStore(cacheDirectory: AppPaths.usageCacheDirectory)
         },
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        findCCSwitchUsageDatabase: @escaping () -> URL? = { nil }
     ) {
         self.storeFactory = storeFactory
         self.calendar = calendar
+        self.findCCSwitchUsageDatabase = findCCSwitchUsageDatabase
     }
 
     var isScanning: Bool { phase == .scanning }
@@ -348,6 +352,14 @@ final class UsageEngine: ObservableObject {
         var paths: [UsageSource: String] = [:]
         var notes: [UsageSource: String] = [:]
         var signatureParts: [String] = []
+        var mirrors: [UsageLocation] = []
+        let mirrorSources: [UsageSource] = [.openCode, .antigravity].filter {
+            settings.usageSetting(for: $0).enabled
+        }
+        if !mirrorSources.isEmpty, let db = findCCSwitchUsageDatabase() {
+            mirrors = mirrorSources.compactMap { UsageLocation.ccSwitchMirror(of: $0, at: db) }
+            signatureParts.append("cc-switch-mirror|\(db.path)")
+        }
 
         for source in UsageSource.dashboardSources {
             let setting = settings.usageSetting(for: source)
@@ -369,10 +381,15 @@ final class UsageEngine: ObservableObject {
                 configured.append(source)
                 paths[source] = canonical
             }
+            if mirrors.contains(where: { $0.source == source }), !configured.contains(source) {
+                configured.append(source)
+                notes[source] = "使用 CC Switch 的本机会话用量"
+            }
         }
 
         configuredSources = configured
         configuredPaths = paths
+        ccSwitchMirrors = mirrors
         availabilityNotes = notes
 
         let newSignature = signatureParts.joined(separator: "\u{1F}")
@@ -521,8 +538,11 @@ final class UsageEngine: ObservableObject {
             return
         }
 
-        var locations: [UsageLocation] = []
+        var locations = ccSwitchMirrors
         for source in configuredSources {
+            if configuredPaths[source] == nil, ccSwitchMirrors.contains(where: { $0.source == source }) {
+                continue
+            }
             guard let path = configuredPaths[source],
                   PathChecks.isAbsolute(path),
                   PathChecks.exists(path) else {

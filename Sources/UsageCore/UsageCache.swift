@@ -624,7 +624,7 @@ final class UsageCache {
                 r.source, r.stable_id, r.provider, r.model, r.timestamp,
                 r.input_tokens, r.output_tokens, r.cached_input_tokens,
                 r.reasoning_tokens, r.duration_ms, r.speed_tokens,
-                r.speed_basis, r.updated_at
+                r.speed_basis, r.updated_at, r.child_key
             FROM usage_record_instances r
             JOIN location_children c
               ON c.source = r.source AND c.child_key = r.child_key AND c.active = 1
@@ -650,7 +650,8 @@ final class UsageCache {
                 durationMilliseconds: statement.optionalDouble(at: 9),
                 speedTokens: statement.optionalInt64(at: 10),
                 speedBasis: statement.string(at: 11),
-                updatedAt: statement.double(at: 12)
+                updatedAt: statement.double(at: 12),
+                isCCSwitchMirror: statement.string(at: 13)?.hasPrefix("cc-switch-mirror:") == true
             )
             guard snapshot.inputTokens >= 0,
                   snapshot.outputTokens >= 0,
@@ -664,7 +665,9 @@ final class UsageCache {
                 ? UsageSource.dsh.rawValue : snapshot.source
             let key = "\(identitySource)|\(snapshot.stableID)"
             if let current = winners[key] {
-                if snapshot.rank > current.rank
+                if current.isCCSwitchMirror != snapshot.isCCSwitchMirror {
+                    if !snapshot.isCCSwitchMirror { winners[key] = snapshot }
+                } else if snapshot.rank > current.rank
                     || (snapshot.rank == current.rank && snapshot.source < current.source) {
                     winners[key] = snapshot
                 }
@@ -727,6 +730,7 @@ private struct RecordSnapshot {
     let speedTokens: Int64?
     let speedBasis: String?
     let updatedAt: Double
+    let isCCSwitchMirror: Bool
 
     var completeness: Int {
         var value = 0

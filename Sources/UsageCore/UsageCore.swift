@@ -16,10 +16,23 @@ public enum UsageSource: String, Codable, CaseIterable, Sendable {
 public struct UsageLocation: Sendable, Hashable {
     public let source: UsageSource
     public let url: URL
+    let usesCCSwitchMirror: Bool
 
     public init(source: UsageSource, url: URL) {
         self.source = source
         self.url = url
+        self.usesCCSwitchMirror = false
+    }
+
+    public static func ccSwitchMirror(of source: UsageSource, at url: URL) -> UsageLocation? {
+        guard source == .openCode || source == .antigravity else { return nil }
+        return UsageLocation(source: source, mirrorURL: url)
+    }
+
+    private init(source: UsageSource, mirrorURL: URL) {
+        self.source = source
+        self.url = mirrorURL
+        self.usesCCSwitchMirror = true
     }
 }
 
@@ -307,6 +320,12 @@ public actor UsageStore {
             throw UsageCoreError.locationMissing(location.source, location.url)
         }
 
+        if location.usesCCSwitchMirror {
+            try await CCSwitchImporter(cache: cache, rootKey: rootKey, mirrorOf: location.source)
+                .refresh(database: location.url)
+            return
+        }
+
         switch location.source {
         case .codex:
             let importer = CodexImporter(cache: cache, rootKey: rootKey)
@@ -351,7 +370,7 @@ public actor UsageStore {
     private func rootKey(for location: UsageLocation) -> String {
         StableKey.location(
             location.url,
-            suffix: "root|\(location.source.rawValue)"
+            suffix: "root|\(location.source.rawValue)\(location.usesCCSwitchMirror ? "|cc-switch-mirror" : "")"
         )
     }
 

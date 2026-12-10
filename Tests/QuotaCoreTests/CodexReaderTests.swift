@@ -59,6 +59,221 @@ final class CodexReaderTests: XCTestCase {
         XCTAssertFalse(metadata.contains("\nHOME=\(canonicalHome)"))
     }
 
+    func testPlanFallsBackToAccountSnapshot() async throws {
+        let temp = try TemporaryDirectory()
+        let home = try makeDedicatedHome(temp.url)
+        let capture = temp.url.appendingPathComponent("plan-methods.txt")
+        let rateJSON = #"{"rateLimits":{"limitId":"codex","limitName":"Codex","primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":1800000000},"secondary":null}}"#
+        let executable = try makeCodexExecutable(
+            in: temp.url,
+            rateJSON: rateJSON,
+            accountJSON: #"{"account":{"type":"chatgpt","email":"synthetic@example.invalid","planType":"plus","workspaceName":"Synthetic"},"requiresOpenaiAuth":true}"#,
+            capture: capture
+        )
+
+        let snapshot = try await QuotaReader.codexSnapshot(
+            executable: executable,
+            home: home,
+            timeout: 3
+        )
+
+        XCTAssertEqual(snapshot.plan, .plus)
+        XCTAssertEqual(snapshot.plan?.displayName, "ChatGPT Plus")
+        XCTAssertEqual(snapshot.windows.count, 1)
+        XCTAssertEqual(snapshot.windows.first?.remainingPercent, 90)
+
+        let methods = try String(contentsOf: capture, encoding: .utf8)
+        XCTAssertEqual(
+            methods.components(separatedBy: "\"method\":\"account/rateLimits/read\"").count - 1,
+            1,
+            "reading the plan must not add an API call"
+        )
+    }
+
+    func testCanonicalCodexPoolPlanWinsOverAccountAndOtherBuckets() async throws {
+        let temp = try TemporaryDirectory()
+        let home = try makeDedicatedHome(temp.url)
+        let rateJSON = """
+        {"rateLimits":{"limitId":"codex","limitName":"Codex","planType":"team","primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":1800000000},"secondary":null},"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":"Codex","planType":"pro","primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":1800000000},"secondary":null},"codex_spark":{"limitId":"codex_spark","limitName":"Spark","planType":"enterprise","primary":{"usedPercent":5,"windowDurationMins":300,"resetsAt":1800000000},"secondary":null}}}
+        """
+        let executable = try makeCodexExecutable(
+            in: temp.url,
+            rateJSON: rateJSON,
+            accountJSON: #"{"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}"#
+        )
+
+        let snapshot = try await QuotaReader.codexSnapshot(
+            executable: executable,
+            home: home,
+            timeout: 3
+        )
+
+        XCTAssertEqual(
+            snapshot.plan,
+            .pro,
+            "the canonical codex pool is authoritative; codex_spark and the account must not override it"
+        )
+        XCTAssertEqual(snapshot.plan?.displayName, "ChatGPT Pro 200")
+        XCTAssertEqual(snapshot.windows.count, 2)
+    }
+
+    func testLegacyRateLimitPoolPlanIsUsedWhenMultiBucketViewIsAbsent() async throws {
+        let temp = try TemporaryDirectory()
+        let home = try makeDedicatedHome(temp.url)
+        let rateJSON = #"{"rateLimits":{"limitId":"codex","limitName":"Codex","planType":"pro","primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":1800000000},"secondary":null}}"#
+        let executable = try makeCodexExecutable(
+            in: temp.url,
+            rateJSON: rateJSON,
+            accountJSON: #"{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}"#
+        )
+
+        let snapshot = try await QuotaReader.codexSnapshot(
+            executable: executable,
+            home: home,
+            timeout: 3
+        )
+
+        XCTAssertEqual(snapshot.plan, .pro)
+        XCTAssertEqual(snapshot.plan?.displayName, "ChatGPT Pro 200")
+        XCTAssertEqual(snapshot.windows.count, 1)
+    }
+
+    func testPlanDegradesSafelyWithoutBreakingQuota() async throws {
+        let temp = try TemporaryDirectory()
+        let window = #""primary":{"usedPercent":10,"windowDurationMins":300,"resetsAt":1800000000},"secondary":null"#
+        let cases: [(name: String, accountJSON: String, rateJSON: String, expected: CodexPlan?)] = [
+            (
+                "both-missing",
+                #"{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}"#,
+                "{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\(window)}}",
+                nil
+            ),
+            (
+                "both-null",
+                #"{"account":{"type":"chatgpt","planType":null},"requiresOpenaiAuth":true}"#,
+                "{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\"planType\":null,\(window)}}",
+                nil
+            ),
+            (
+                "both-unknown",
+                #"{"account":{"type":"chatgpt","planType":"future_plus"},"requiresOpenaiAuth":true}"#,
+                "{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\"planType\":\"future_pro\",\(window)}}",
+                nil
+            ),
+            (
+                "both-wrong-type",
+                #"{"account":{"type":"chatgpt","planType":42},"requiresOpenaiAuth":true}"#,
+                "{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\"planType\":42,\(window)}}",
+                nil
+            ),
+            (
+                "rate-null-falls-back-to-account",
+                #"{"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}"#,
+                "{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\"planType\":null,\(window)}}",
+                .plus
+            ),
+            (
+                "rate-unknown-falls-back-to-account",
+                #"{"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}"#,
+                "{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\"planType\":\"future_pro\",\(window)}}",
+                .plus
+            ),
+            (
+                "empty-values",
+                #"{"account":{"type":"chatgpt","planType":""},"requiresOpenaiAuth":true}"#,
+                "{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\"planType\":\"\",\(window)}}",
+                nil
+            ),
+            (
+                "other-bucket-is-not-a-hint",
+                #"{"account":{"type":"chatgpt","planType":"plus"},"requiresOpenaiAuth":true}"#,
+                "{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\(window)},\"rateLimitsByLimitId\":{\"codex\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\(window)},\"codex_spark\":{\"limitId\":\"codex_spark\",\"limitName\":\"Spark\",\"planType\":\"enterprise\",\(window)}}}",
+                .plus
+            ),
+            (
+                "other-bucket-alone-does-not-invent",
+                #"{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}"#,
+                "{\"rateLimits\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\(window)},\"rateLimitsByLimitId\":{\"codex\":{\"limitId\":\"codex\",\"limitName\":\"Codex\",\(window)},\"codex_spark\":{\"limitId\":\"codex_spark\",\"limitName\":\"Spark\",\"planType\":\"enterprise\",\(window)}}}",
+                nil
+            )
+        ]
+
+        for testCase in cases {
+            let directory = temp.url.appendingPathComponent(testCase.name, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            let home = try makeDedicatedHome(directory)
+            let executable = try makeCodexExecutable(
+                in: directory,
+                rateJSON: testCase.rateJSON,
+                accountJSON: testCase.accountJSON
+            )
+
+            let snapshot = try await QuotaReader.codexSnapshot(
+                executable: executable,
+                home: home,
+                timeout: 3
+            )
+
+            XCTAssertFalse(snapshot.windows.isEmpty, testCase.name)
+            XCTAssertEqual(snapshot.windows.first?.remainingPercent, 90, testCase.name)
+            XCTAssertEqual(snapshot.plan, testCase.expected, testCase.name)
+        }
+    }
+
+    func testCodexPlanWhitelistDisplayNamesAndCodable() throws {
+        let cases: [(wire: String, plan: CodexPlan, display: String)] = [
+            ("free", .free, "ChatGPT Free"),
+            ("go", .go, "ChatGPT Go"),
+            ("plus", .plus, "ChatGPT Plus"),
+            ("pro", .pro, "ChatGPT Pro 200"),
+            ("prolite", .proLite, "ChatGPT Pro 100"),
+            ("promax", .proMax, "ChatGPT Pro 500"),
+            ("team", .team, "ChatGPT Team"),
+            ("business", .business, "ChatGPT Business"),
+            ("self_serve_business_prolite", .businessProLite, "ChatGPT Business Premium"),
+            ("self_serve_business_usage_based", .businessUsageBased, "ChatGPT Business (Usage Based)"),
+            ("enterprise", .enterprise, "ChatGPT Enterprise"),
+            ("enterprise_cbp_automation", .enterpriseAutomation, "ChatGPT Enterprise (Automation)"),
+            ("enterprise_cbp_usage_based", .enterpriseUsageBased, "ChatGPT Enterprise (Usage Based)"),
+            ("edu", .edu, "ChatGPT Edu"),
+            ("edu_plus", .eduPlus, "ChatGPT Edu Plus"),
+            ("edu_pro", .eduPro, "ChatGPT Edu Pro"),
+            ("sci", .academic, "ChatGPT Academic Researchers"),
+            ("sci_plus", .academicPlus, "ChatGPT Academic Researchers Plus"),
+            ("education", .edu, "ChatGPT Edu"),
+            ("hc", .enterprise, "ChatGPT Enterprise"),
+            ("ent26", .enterprise, "ChatGPT Enterprise"),
+            ("hc_consumption", .enterprise, "ChatGPT Enterprise"),
+            ("law", .enterprise, "ChatGPT Enterprise"),
+            ("finserv", .enterprise, "ChatGPT Enterprise"),
+            (" PLUS ", .plus, "ChatGPT Plus")
+        ]
+
+        for testCase in cases {
+            XCTAssertEqual(CodexPlan(wireValue: testCase.wire), testCase.plan, testCase.wire)
+            XCTAssertEqual(
+                CodexPlan(wireValue: testCase.wire)?.displayName,
+                testCase.display,
+                testCase.wire
+            )
+        }
+        for raw in ["", "   ", "unknown", "chatgpt_plus", "new_tier"] {
+            XCTAssertNil(CodexPlan(wireValue: raw), raw)
+        }
+
+        let encoded = try JSONEncoder().encode(CodexPlan.proMax)
+        XCTAssertEqual(String(decoding: encoded, as: UTF8.self), "\"promax\"")
+        XCTAssertEqual(try JSONDecoder().decode(CodexPlan.self, from: encoded), .proMax)
+    }
+
+    func testSnapshotInitializerKeepsLegacyCallSitesWorking() {
+        let legacy = CodexQuotaSnapshot(windows: [], resetCredits: nil)
+        XCTAssertNil(legacy.plan)
+
+        let withPlan = CodexQuotaSnapshot(windows: [], resetCredits: nil, plan: .enterprise)
+        XCTAssertEqual(withPlan.plan?.displayName, "ChatGPT Enterprise")
+    }
+
     func testLegacyRateLimitsFieldStillWorks() async throws {
         let temp = try TemporaryDirectory()
         let home = try makeDedicatedHome(temp.url)

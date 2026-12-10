@@ -11,12 +11,11 @@ struct CachedQuotaEntry: Codable {
     /// before this field existed, which decode as `nil` (unknown, not zero).
     /// Opaque credit identifiers and backend raw text are never stored.
     var resetCredits: CodexResetCredits? = nil
+    var codexPlan: CodexPlan? = nil
 }
 
-/// Persists only quota labels, numbers, timestamps, display-safe reset-credit
-/// expiries, and a non-secret configuration identity. No credentials, provider
-/// tokens, opaque reset-credit ids, command output, or raw Codex paths are
-/// written here.
+/// Persists only quota labels, numbers, timestamps, subscription tiers,
+/// display-safe reset-credit expiries, and a non-secret configuration identity.
 @MainActor
 final class QuotaCacheStore {
     private(set) var entries: [String: CachedQuotaEntry] = [:]

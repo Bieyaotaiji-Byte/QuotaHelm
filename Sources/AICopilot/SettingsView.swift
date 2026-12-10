@@ -4,6 +4,7 @@ import SwiftUI
 import UsageCore
 
 struct SettingsView: View {
+    let updates: AppUpdateChecker
     @EnvironmentObject private var store: SettingsStore
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var quota: QuotaEngine
@@ -20,6 +21,7 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 header
+                applicationSection
                 DiscoverySection(discovery: model.discovery)
                 codexSection
                 antigravitySection
@@ -52,6 +54,14 @@ struct SettingsView: View {
             Text("QuotaHelm · 本机菜单栏工具 · 多账号")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private var applicationSection: some View {
+        SettingsSection(title: "启动与更新", subtitle: nil) {
+            LoginItemSettingsView()
+            Divider().opacity(0.5)
+            AppUpdateSettingsView(checker: updates)
         }
     }
 
@@ -470,7 +480,7 @@ struct SettingsView: View {
     private var refreshSection: some View {
         SettingsSection(
             title: "刷新策略",
-            subtitle: "首次打开面板后按设定间隔查询额度。请求串行，失败时逐步延长重试间隔。服务器要求的等待时间也适用于手动刷新。"
+            subtitle: "应用运行时按设定间隔在后台查询额度。请求串行，失败时逐步延长重试间隔。服务器要求的等待时间也适用于手动刷新。"
         ) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -511,7 +521,7 @@ struct SettingsView: View {
     private var privacySection: some View {
         SettingsSection(title: "数据与边界", subtitle: nil) {
             VStack(alignment: .leading, spacing: 5) {
-                bullet("首次打开面板前不查询额度或读取钥匙串。打开后按设置间隔刷新额度，也可手动刷新。")
+                bullet("启动后先显示额度缓存，再按设置间隔在后台刷新。钥匙串需要授权时可在账号设置中手动解锁。")
                 bullet("额度历史保存在本机，包含配置身份、窗口标识、剩余百分比、采样和重置时间。")
                 Text(AppPaths.supportDirectory.path)
                     .font(.system(size: 9, design: .monospaced))
@@ -762,6 +772,206 @@ extension LocalAccountProvider {
     }
 }
 
+// MARK: - Codex home
+
+/// Committed `CODEX_HOME` editor.
+///
+/// A local draft keeps a half-typed path from looking like an identity change.
+/// Only the commit paths (Return, focus loss, or the folder picker) call
+/// `setHomePath`, so the recorded subscription day follows the same rule for
+/// text edits and for the file picker.
+private struct CodexHomeRow: View {
+    let profile: CodexProfile
+
+    @EnvironmentObject private var store: SettingsStore
+    @State private var draft: String
+    @FocusState private var focused: Bool
+
+    init(profile: CodexProfile) {
+        self.profile = profile
+        _draft = State(initialValue: profile.homePath)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("CODEX_HOME")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                TextField("/Users/you/.aicopilot/codex-work", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .focused($focused)
+                    .onSubmit(commit)
+                Button(action: chooseDirectory) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("选择 CODEX_HOME")
+            }
+        }
+        .onChange(of: focused) { isFocused in
+            if !isFocused { commit() }
+        }
+        .onChange(of: profile.homePath) { newValue in
+            if !focused, newValue != draft { draft = newValue }
+        }
+        .onDisappear(perform: commit)
+    }
+
+    private func commit() {
+        guard let index = store.settings.codexProfiles.firstIndex(where: { $0.id == profile.id }) else {
+            return
+        }
+        store.settings.codexProfiles[index].setHomePath(draft)
+    }
+
+    private func chooseDirectory() {
+        guard let directory = LocalFilePicker.directory(
+            title: "选择独立的 CODEX_HOME 登录目录",
+            message: "目录需要属于当前用户且权限为 0700。"
+        ) else { return }
+        draft = directory.path
+        commit()
+    }
+}
+
+// MARK: - Codex subscription end
+
+/// Manual subscription end day for one Codex profile.
+///
+/// The official `PlanType` carries no billing date, so this is a local,
+/// user-owned annotation. It is edited through a draft picker and saved only
+/// on confirmation, keeping day precision.
+private struct SubscriptionEndEditor: View {
+    let profile: CodexProfile
+
+    @EnvironmentObject private var store: SettingsStore
+    @State private var showingEditor = false
+    @State private var draft = Date()
+    @State private var draftedHome = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("订阅到期日")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                if let endsAt = profile.subscriptionEndsAt {
+                    Text(CodexSubscriptionDate.text(for: endsAt))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .help("仅按天显示，不推断具体到期时刻")
+                    Button {
+                        open(endsAt)
+                    } label: {
+                        Image(systemName: "calendar")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("编辑订阅到期日")
+                    Button("清除") {
+                        record(nil)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .help("清除手动记录的订阅到期日")
+                } else {
+                    SmallActionButton(title: "记录日期", symbol: "calendar.badge.plus") {
+                        open(nil)
+                    }
+                }
+
+                Text("手动记录")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(.tertiary)
+
+                Spacer(minLength: 4)
+
+                billingLink
+            }
+        }
+        .popover(isPresented: $showingEditor) {
+            editor
+        }
+    }
+
+    private var billingLink: some View {
+        Button {
+            NSWorkspace.shared.open(CodexSubscriptionDate.officialBillingURL)
+        } label: {
+            HStack(spacing: 3) {
+                Text("官方账单")
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 7, weight: .semibold))
+            }
+            .font(.system(size: 8.5))
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("在默认浏览器打开 ChatGPT 官方账单设置（OpenAI 帮助 9039756）；应用不读取账单，也不发起账号请求")
+    }
+
+    private var editor: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("订阅到期日")
+                .font(.system(size: 11, weight: .semibold))
+            DatePicker("", selection: $draft, displayedComponents: .date)
+                .datePickerStyle(.graphical)
+                .labelsHidden()
+            Text("手动记录，仅保存日期；官方日期请以「官方账单」页为准。")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("取消") {
+                    showingEditor = false
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("保存") {
+                    save()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(12)
+        .frame(width: 300)
+    }
+
+    private func open(_ date: Date?) {
+        draftedHome = profile.homePath
+        draft = date ?? CodexSubscriptionDate.dayAnchor(for: Date())
+        showingEditor = true
+    }
+
+    /// Saves only while the editor still belongs to the same canonical
+    /// `CODEX_HOME` it was opened from. If the path changed underneath the
+    /// popover, the old account's date must not attach to the new one.
+    private func save() {
+        showingEditor = false
+        guard let index = store.settings.codexProfiles.firstIndex(where: { $0.id == profile.id }) else {
+            return
+        }
+        let current = CodexProfileIdentity.canonicalHome(store.settings.codexProfiles[index].homePath)
+        guard current == CodexProfileIdentity.canonicalHome(draftedHome) else {
+            return
+        }
+        store.settings.codexProfiles[index].setSubscriptionEndDate(draft)
+    }
+
+    private func record(_ date: Date?) {
+        guard let index = store.settings.codexProfiles.firstIndex(where: { $0.id == profile.id }) else {
+            return
+        }
+        store.settings.codexProfiles[index].setSubscriptionEndDate(date)
+    }
+}
+
 // MARK: - Codex row
 
 private struct CodexProfileRow: View {
@@ -802,19 +1012,7 @@ private struct CodexProfileRow: View {
                 .help("删除配置档")
             }
 
-            pathRow(
-                title: "CODEX_HOME",
-                keyPath: \.homePath,
-                placeholder: "/Users/you/.aicopilot/codex-work",
-                symbol: "folder"
-            ) {
-                if let directory = LocalFilePicker.directory(
-                    title: "选择独立的 CODEX_HOME 登录目录",
-                    message: "目录需要属于当前用户且权限为 0700。"
-                ), let index = store.settings.codexProfiles.firstIndex(where: { $0.id == profile.id }) {
-                    store.settings.codexProfiles[index].homePath = directory.path
-                }
-            }
+            CodexHomeRow(profile: profile)
 
             pathRow(
                 title: "codex 可执行",
@@ -829,6 +1027,8 @@ private struct CodexProfileRow: View {
                     store.settings.codexProfiles[index].executablePath = file.path
                 }
             }
+
+            SubscriptionEndEditor(profile: profile)
 
             ForEach(Array(issues.enumerated()), id: \.offset) { _, issue in
                 warning(issue)
@@ -1160,6 +1360,7 @@ private struct OpenCodeAccountRow: View {
 
     @State private var keyDraft = ""
     @State private var message: String?
+    @State private var isUnlocking = false
     @State private var replacementCandidates: [LocalAccountCandidate] = []
     @State private var replacementSourceName = ""
     @State private var showReplacementPicker = false
@@ -1230,6 +1431,30 @@ private struct OpenCodeAccountRow: View {
                         .font(.system(size: 10))
                     }
                 }
+                if model.keyStatus(for: account) != .notSaved,
+                   model.keyAccess(for: account) != .cached {
+                    HStack(spacing: 6) {
+                        Button {
+                            unlockKey()
+                        } label: {
+                            Label(unlockButtonTitle, systemImage: "lock.open")
+                                .font(.system(size: 10))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isUnlocking)
+                        if isUnlocking {
+                            ProgressView().controlSize(.mini)
+                            Text("等待系统授权…")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    Text("自动刷新不会弹窗。系统要求授权时，可在这里解锁；本次运行内会复用授权结果。")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if reference == KeychainStore.legacyReference {
                     Text("这是 v1 遗留的固定钥匙串项；迁移只把它记录为一个账号，未读取、未复制、未删除它。")
                         .font(.system(size: 9))
@@ -1277,7 +1502,14 @@ private struct OpenCodeAccountRow: View {
             case .notChecked:
                 return "尚未读取钥匙串"
             case .saved:
-                return "钥匙串已保存"
+                switch model.keyAccess(for: account) {
+                case .cached:
+                    return "钥匙串已保存 · 已授权"
+                case .unlockRequired:
+                    return "钥匙串已保存 · 待解锁"
+                case .notCached, .notKeychain:
+                    return "钥匙串已保存"
+                }
             case .notSaved:
                 return "尚未保存 Key"
             case let .accessDenied(status):
@@ -1344,6 +1576,28 @@ private struct OpenCodeAccountRow: View {
                 store.settings.openCodeGoAccounts[index].enabled = value
             }
         )
+    }
+
+    private var unlockButtonTitle: String {
+        if case .unlockRequired = model.keyAccess(for: account) {
+            return "解锁读取"
+        }
+        return "读取并缓存"
+    }
+
+    private func unlockKey() {
+        guard !isUnlocking else { return }
+        isUnlocking = true
+        message = nil
+        Task { @MainActor in
+            defer { isUnlocking = false }
+            do {
+                try await model.unlockOpenCodeKey(accountID: account.id)
+                message = "已读取该账号的 Key；本次运行内刷新不再询问"
+            } catch {
+                message = KeychainStore.message(for: error)
+            }
+        }
     }
 
     private func saveKey() {

@@ -2,15 +2,19 @@ import SwiftUI
 
 // MARK: - Measured history
 //
-// The history surface is intentionally quiet: one measured line, one dashed
-// uniform-budget diagonal, and an optional projection. Measured points stay
-// within one reset cycle. A new visible sample gets a brief halo.
+// Quiet precision history chart inside an inset well: measured area + stroke,
+// optional dashed uniform-budget diagonal, "now" marker, dashed exhaustion
+// projection, and lightweight continuous-hover sample scrubbing with zero
+// idle timers.
 
 struct QuotaHistorySection: View {
     let series: QuotaHistoryPresentation
     let severity: QuotaSeverity
     let phase: QuotaAccountPhase
     let now: Date
+    var isVisible: Bool = true
+
+    @State private var hoveredSample: QuotaHistorySample?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -22,7 +26,9 @@ struct QuotaHistorySection: View {
                 QuotaHistoryChart(
                     series: series,
                     severity: severity,
-                    now: now
+                    now: now,
+                    isVisible: isVisible,
+                    hoveredSample: $hoveredSample
                 )
 
                 legend
@@ -37,11 +43,11 @@ struct QuotaHistorySection: View {
     }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text("实测历史")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 9.5, weight: .semibold))
                 .foregroundStyle(.secondary)
-                .tracking(0.3)
+                .tracking(0.2)
 
             Text(sampleCountText)
                 .font(.system(size: 8.5, weight: .medium))
@@ -50,9 +56,25 @@ struct QuotaHistorySection: View {
 
             Spacer(minLength: 4)
 
-            if let latest = series.latestObservedAt {
-                Text(Display.stamp(latest, now: now))
-                    .font(.system(size: 8))
+            if let hoveredSample {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(PanelPalette.accent)
+                        .frame(width: 4.5, height: 4.5)
+                    Text("\(Display.stamp(hoveredSample.observedAt, now: now)) · \(Int(hoveredSample.remainingPercent.rounded()))%")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(PanelPalette.accent)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(PanelPalette.selectedFill)
+                )
+            } else if let latest = series.latestObservedAt {
+                Text("最近 \(Display.stamp(latest, now: now))")
+                    .font(.system(size: 8.5, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)
                     .help("最近一个样本：\(Display.dateTime(latest))")
@@ -80,7 +102,7 @@ struct QuotaHistorySection: View {
             Spacer(minLength: 4)
             if series.measuredPointCount != series.samples.count, !series.isFallback {
                 Text("共 \(series.measuredPointCount) 点")
-                    .font(.system(size: 7.5))
+                    .font(.system(size: 8))
                     .monospacedDigit()
                     .foregroundStyle(.tertiary)
             }
@@ -98,20 +120,20 @@ struct QuotaHistorySection: View {
 
     private func projectionRow(_ projection: Date) -> some View {
         let tint = PanelPalette.projection
-        return HStack(alignment: .top, spacing: 6) {
+        return HStack(alignment: .top, spacing: 7) {
             Image(systemName: "chart.line.uptrend.xyaxis")
-                .font(.system(size: 9.5, weight: .medium))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(tint)
                 .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 1.5) {
                 Text("按实测趋势，预计 \(Display.dateTime(projection)) 耗尽")
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Text(projectionDetail(projection))
-                    .font(.system(size: 8))
+                    .font(.system(size: 8.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -120,15 +142,15 @@ struct QuotaHistorySection: View {
 
             PanelTag(text: "预测", tint: tint, dot: false, symbol: "sparkles")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6.5)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(tint.opacity(0.07))
+                .fill(tint.opacity(0.08))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(tint.opacity(0.12), lineWidth: 0.5)
+                .strokeBorder(tint.opacity(0.18), lineWidth: 0.6)
         )
         .accessibilityElement(children: .combine)
     }
@@ -160,7 +182,7 @@ struct QuotaHistorySection: View {
                 Text("路径仅绘制最近 \(series.samples.count) 个点。")
             }
         }
-        .font(.system(size: 7.5))
+        .font(.system(size: 8))
         .foregroundStyle(.tertiary)
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -185,7 +207,7 @@ private struct QuotaHistoryEmptyState: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("还没有实测历史")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Text(detail)
                     .font(.system(size: 8.5))
@@ -198,11 +220,11 @@ private struct QuotaHistoryEmptyState: View {
         .padding(9)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(PanelPalette.surfaceQuiet)
+                .fill(PanelPalette.surfaceInset)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(PanelPalette.hairline, lineWidth: 0.5)
+                .strokeBorder(PanelPalette.hairline, lineWidth: 0.6)
         )
         .accessibilityElement(children: .combine)
     }
@@ -231,6 +253,8 @@ struct QuotaHistoryChart: View {
     let series: QuotaHistoryPresentation
     let severity: QuotaSeverity
     let now: Date
+    var isVisible: Bool = true
+    @Binding var hoveredSample: QuotaHistorySample?
 
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.brandReduceMotion) private var motionOverride
@@ -239,6 +263,20 @@ struct QuotaHistoryChart: View {
     @State private var lastToken = ""
     @State private var chartOpacity: Double = 1
     @State private var pulse = true
+
+    init(
+        series: QuotaHistoryPresentation,
+        severity: QuotaSeverity,
+        now: Date,
+        isVisible: Bool = true,
+        hoveredSample: Binding<QuotaHistorySample?> = .constant(nil)
+    ) {
+        self.series = series
+        self.severity = severity
+        self.now = now
+        self.isVisible = isVisible
+        _hoveredSample = hoveredSample
+    }
 
     private var reduceMotion: Bool {
         motionOverride ?? systemReduceMotion
@@ -252,13 +290,32 @@ struct QuotaHistoryChart: View {
                         draw(context: &context, size: size)
                     }
 
-                    if !reduceMotion {
+                    if !reduceMotion && isVisible && hoveredSample == nil {
                         latestHalo(in: proxy.size)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case let .active(location):
+                        hoveredSample = nearestSample(to: location, in: proxy.size)
+                    case .ended:
+                        hoveredSample = nil
                     }
                 }
                 .opacity(chartOpacity)
             }
-            .frame(height: 108)
+            .frame(height: 96)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(PanelPalette.surfaceInset)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(PanelPalette.hairline, lineWidth: 0.6)
+            )
 
             axisRow
         }
@@ -272,14 +329,15 @@ struct QuotaHistoryChart: View {
         .onChange(of: series.sampleToken) { token in
             guard hasAppeared, token != lastToken else { return }
             lastToken = token
-            guard !reduceMotion else { return }
+            hoveredSample = nil
+            guard isVisible, !reduceMotion else { return }
 
-            chartOpacity = 0.70
-            withAnimation(.easeOut(duration: 0.30)) {
+            chartOpacity = 0.72
+            withAnimation(PanelMotion.numeric) {
                 chartOpacity = 1
             }
             pulse = false
-            withAnimation(.easeOut(duration: 0.68)) {
+            withAnimation(.easeOut(duration: 0.60)) {
                 pulse = true
             }
         }
@@ -290,10 +348,10 @@ struct QuotaHistoryChart: View {
     // MARK: Geometry
 
     private func plotRect(in size: CGSize) -> CGRect {
-        let left: CGFloat = 29
-        let top: CGFloat = 4
-        let right: CGFloat = 7
-        let bottom: CGFloat = 5
+        let left: CGFloat = 26
+        let top: CGFloat = 5
+        let right: CGFloat = 6
+        let bottom: CGFloat = 6
         return CGRect(
             x: left,
             y: top,
@@ -317,6 +375,14 @@ struct QuotaHistoryChart: View {
         return plot.minX + CGFloat(min(1, max(0, progress))) * plot.width
     }
 
+    private func nearestSample(to location: CGPoint, in size: CGSize) -> QuotaHistorySample? {
+        let plot = plotRect(in: size)
+        guard !series.samples.isEmpty, location.x >= plot.minX - 6 else { return nil }
+        return series.samples.min(by: { lhs, rhs in
+            abs(point(lhs, in: plot).x - location.x) < abs(point(rhs, in: plot).x - location.x)
+        })
+    }
+
     // MARK: Canvas
 
     private func draw(context: inout GraphicsContext, size: CGSize) {
@@ -327,6 +393,7 @@ struct QuotaHistoryChart: View {
         drawNowMarker(context: &context, plot: plot)
         drawMeasured(context: &context, plot: plot)
         drawProjection(context: &context, plot: plot)
+        drawHoverCursor(context: &context, plot: plot)
     }
 
     private func drawGrid(context: inout GraphicsContext, plot: CGRect) {
@@ -344,14 +411,13 @@ struct QuotaHistoryChart: View {
             )
         }
 
-        // Baseline is one step stronger so the 0% edge is unambiguous.
         var baseline = Path()
         baseline.move(to: CGPoint(x: plot.minX, y: plot.maxY))
         baseline.addLine(to: CGPoint(x: plot.maxX, y: plot.maxY))
         context.stroke(
             baseline,
             with: .color(PanelPalette.chartBaseline),
-            style: StrokeStyle(lineWidth: 0.6)
+            style: StrokeStyle(lineWidth: 0.65)
         )
 
         let labels: [(String, CGFloat)] = [
@@ -361,9 +427,9 @@ struct QuotaHistoryChart: View {
         ]
         for (text, y) in labels {
             let label = Text(text)
-                .font(.system(size: 7, design: .rounded))
+                .font(.system(size: 7, weight: .medium, design: .rounded))
                 .foregroundColor(PanelPalette.inkTertiary)
-            context.draw(label, at: CGPoint(x: plot.minX - 6, y: y), anchor: .trailing)
+            context.draw(label, at: CGPoint(x: plot.minX - 5, y: y), anchor: .trailing)
         }
     }
 
@@ -374,7 +440,7 @@ struct QuotaHistoryChart: View {
         path.addLine(to: CGPoint(x: plot.maxX, y: plot.maxY))
         context.stroke(
             path,
-            with: .color(PanelPalette.inkTertiary.opacity(0.72)),
+            with: .color(PanelPalette.inkTertiary.opacity(0.75)),
             style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [3, 3])
         )
     }
@@ -390,8 +456,8 @@ struct QuotaHistoryChart: View {
         path.addLine(to: CGPoint(x: x, y: plot.maxY))
         context.stroke(
             path,
-            with: .color(PanelPalette.accent.opacity(0.22)),
-            style: StrokeStyle(lineWidth: 0.8, dash: [1.5, 2.5])
+            with: .color(PanelPalette.accent.opacity(0.24)),
+            style: StrokeStyle(lineWidth: 0.85, dash: [1.5, 2.5])
         )
     }
 
@@ -404,8 +470,8 @@ struct QuotaHistoryChart: View {
             var area = Path()
             area.move(to: CGPoint(x: first.x, y: plot.maxY))
             area.addLine(to: first)
-            for point in points.dropFirst() {
-                area.addLine(to: point)
+            for pt in points.dropFirst() {
+                area.addLine(to: pt)
             }
             area.addLine(to: CGPoint(x: last.x, y: plot.maxY))
             area.closeSubpath()
@@ -413,8 +479,8 @@ struct QuotaHistoryChart: View {
                 area,
                 with: .linearGradient(
                     Gradient(colors: [
-                        PanelPalette.accent.opacity(0.17),
-                        PanelPalette.accent.opacity(0.012)
+                        PanelPalette.accent.opacity(0.22),
+                        PanelPalette.accent.opacity(0.015)
                     ]),
                     startPoint: CGPoint(x: 0, y: plot.minY),
                     endPoint: CGPoint(x: 0, y: plot.maxY)
@@ -423,13 +489,13 @@ struct QuotaHistoryChart: View {
 
             var line = Path()
             line.move(to: first)
-            for point in points.dropFirst() {
-                line.addLine(to: point)
+            for pt in points.dropFirst() {
+                line.addLine(to: pt)
             }
             context.stroke(
                 line,
-                with: .color(PanelPalette.accent.opacity(0.92)),
-                style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
+                with: .color(PanelPalette.accent.opacity(0.95)),
+                style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round)
             )
         }
 
@@ -437,8 +503,8 @@ struct QuotaHistoryChart: View {
         for index in samples.indices where samples.count <= 48 || index % stride == 0 {
             let center = points[index]
             let isLatest = index == samples.index(before: samples.endIndex)
-            let radius: CGFloat = isLatest ? 2.5 : 1.35
-            let tint = isLatest ? severity.tint : PanelPalette.accent.opacity(0.72)
+            let radius: CGFloat = isLatest ? 2.6 : 1.4
+            let tint = isLatest ? severity.tint : PanelPalette.accent.opacity(0.75)
             let rect = CGRect(
                 x: center.x - radius,
                 y: center.y - radius,
@@ -448,11 +514,9 @@ struct QuotaHistoryChart: View {
             context.fill(Path(ellipseIn: rect), with: .color(tint))
         }
 
-        // A quiet halo behind the latest point keeps it findable without
-        // adding a second line.
         if let latest = points.last {
-            let halo = CGRect(x: latest.x - 5, y: latest.y - 5, width: 10, height: 10)
-            context.fill(Path(ellipseIn: halo), with: .color(severity.tint.opacity(0.10)))
+            let halo = CGRect(x: latest.x - 5.5, y: latest.y - 5.5, width: 11, height: 11)
+            context.fill(Path(ellipseIn: halo), with: .color(severity.tint.opacity(0.14)))
         }
     }
 
@@ -474,16 +538,35 @@ struct QuotaHistoryChart: View {
         path.addLine(to: CGPoint(x: targetX, y: plot.maxY))
         context.stroke(
             path,
-            with: .color(PanelPalette.projection.opacity(0.82)),
-            style: StrokeStyle(lineWidth: 1.1, lineCap: .round, dash: [2.5, 3])
+            with: .color(PanelPalette.projection.opacity(0.86)),
+            style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [2.5, 3])
         )
 
-        let marker = CGRect(x: targetX - 2.2, y: plot.maxY - 2.2, width: 4.4, height: 4.4)
+        let marker = CGRect(x: targetX - 2.3, y: plot.maxY - 2.3, width: 4.6, height: 4.6)
         context.stroke(
             Path(ellipseIn: marker),
-            with: .color(PanelPalette.projection.opacity(0.9)),
+            with: .color(PanelPalette.projection.opacity(0.95)),
+            style: StrokeStyle(lineWidth: 1.0)
+        )
+    }
+
+    private func drawHoverCursor(context: inout GraphicsContext, plot: CGRect) {
+        guard let hoveredSample else { return }
+        let center = point(hoveredSample, in: plot)
+
+        var line = Path()
+        line.move(to: CGPoint(x: center.x, y: plot.minY))
+        line.addLine(to: CGPoint(x: center.x, y: plot.maxY))
+        context.stroke(
+            line,
+            with: .color(PanelPalette.accent.opacity(0.45)),
             style: StrokeStyle(lineWidth: 0.9)
         )
+
+        let ring = CGRect(x: center.x - 4.5, y: center.y - 4.5, width: 9, height: 9)
+        context.fill(Path(ellipseIn: ring), with: .color(PanelPalette.accent.opacity(0.20)))
+        let dot = CGRect(x: center.x - 2.5, y: center.y - 2.5, width: 5, height: 5)
+        context.fill(Path(ellipseIn: dot), with: .color(PanelPalette.accent))
     }
 
     // MARK: Halo
@@ -496,7 +579,7 @@ struct QuotaHistoryChart: View {
                 Circle()
                     .stroke(severity.tint.opacity(0.55), lineWidth: 1)
                     .frame(width: 8, height: 8)
-                    .scaleEffect(pulse ? 2.35 : 0.9)
+                    .scaleEffect(pulse ? 2.3 : 0.9)
                     .opacity(pulse ? 0 : 0.8)
                     .position(x: center.x, y: center.y)
                     .allowsHitTesting(false)
@@ -524,7 +607,7 @@ struct QuotaHistoryChart: View {
                 Text("现在")
             }
         }
-        .font(.system(size: 7.5))
+        .font(.system(size: 8))
         .monospacedDigit()
         .foregroundStyle(.tertiary)
         .lineLimit(1)
@@ -556,8 +639,7 @@ struct QuotaHistoryChart: View {
 
 // MARK: - Sparkline
 
-/// A tiny, axis-free copy of the measured path for the focus card. It never
-/// invents a budget line: at this size the detail chart owns that explanation.
+/// Compact axis-free sparkline for telemetry cards.
 struct QuotaSparkline: View {
     let samples: [QuotaHistorySample]
     let tint: Color
@@ -587,15 +669,15 @@ struct QuotaSparkline: View {
                 var area = Path()
                 area.move(to: CGPoint(x: first.x, y: plot.maxY))
                 area.addLine(to: first)
-                for point in points.dropFirst() {
-                    area.addLine(to: point)
+                for pt in points.dropFirst() {
+                    area.addLine(to: pt)
                 }
                 area.addLine(to: CGPoint(x: last.x, y: plot.maxY))
                 area.closeSubpath()
                 context.fill(
                     area,
                     with: .linearGradient(
-                        Gradient(colors: [tint.opacity(0.16), tint.opacity(0.005)]),
+                        Gradient(colors: [tint.opacity(0.20), tint.opacity(0.01)]),
                         startPoint: CGPoint(x: 0, y: plot.minY),
                         endPoint: CGPoint(x: 0, y: plot.maxY)
                     )
@@ -603,18 +685,18 @@ struct QuotaSparkline: View {
 
                 var line = Path()
                 line.move(to: first)
-                for point in points.dropFirst() {
-                    line.addLine(to: point)
+                for pt in points.dropFirst() {
+                    line.addLine(to: pt)
                 }
                 context.stroke(
                     line,
-                    with: .color(tint.opacity(0.9)),
-                    style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round)
+                    with: .color(tint.opacity(0.95)),
+                    style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round)
                 )
             }
 
             if let last = points.last {
-                let radius: CGFloat = 1.8
+                let radius: CGFloat = 1.9
                 context.fill(
                     Path(ellipseIn: CGRect(
                         x: last.x - radius,
@@ -633,7 +715,6 @@ struct QuotaSparkline: View {
 // MARK: - Relative copy
 
 enum QuotaHistoryCopy {
-    /// "约 2 小时 13 分后" without reusing reset wording for a forecast.
     static func after(_ date: Date, now: Date) -> String {
         let interval = date.timeIntervalSince(now)
         if interval <= 0 { return "现在" }

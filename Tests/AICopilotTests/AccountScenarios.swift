@@ -584,6 +584,7 @@ enum AccountScenarios {
         let loaded = cache.entry(for: "codex|legacy", identity: legacyIdentity)
         try check(loaded != nil, "cache entry written before reset-credit support must still load")
         try check(loaded?.resetCredits == nil, "an old entry means unknown credits, not zero credits")
+        try check(loaded?.codexPlan == nil, "old entries have no subscription tier")
 
         let credits = CodexResetCredits(
             availableCount: 2,
@@ -598,12 +599,14 @@ enum AccountScenarios {
                 fetchedAt: Date(timeIntervalSince1970: 1_800_000_000),
                 windows: [QuotaWindow(label: "Codex · Primary 5-hour", remainingPercent: 50)],
                 identity: identity,
-                resetCredits: credits
+                resetCredits: credits,
+                codexPlan: .plus
             ),
             for: "codex|new"
         )
 
         let reloaded = QuotaCacheStore(url: cacheURL)
+        try checkEqual(reloaded.entry(for: "codex|new", identity: identity)?.codexPlan, .plus, "plan round-trip")
         try checkEqual(
             reloaded.entry(for: "codex|new", identity: identity)?.resetCredits,
             credits,
@@ -647,14 +650,16 @@ enum AccountScenarios {
             .success(
                 CodexQuotaSnapshot(
                     windows: [QuotaWindow(label: "Codex · Primary 5-hour", remainingPercent: 75)],
-                    resetCredits: creditsA
+                    resetCredits: creditsA,
+                    plan: .plus
                 )
             ),
             .failure(.unavailable),
             .success(
                 CodexQuotaSnapshot(
                     windows: [QuotaWindow(label: "Codex · Primary 5-hour", remainingPercent: 80)],
-                    resetCredits: CodexResetCredits(availableCount: 2, credits: nil)
+                    resetCredits: CodexResetCredits(availableCount: 2, credits: nil),
+                    plan: .pro
                 )
             ),
             .success(
@@ -671,7 +676,8 @@ enum AccountScenarios {
                 }
                 return CodexQuotaSnapshot(
                     windows: [QuotaWindow(label: "Codex · Primary 5-hour", remainingPercent: 50)],
-                    resetCredits: CodexResetCredits(availableCount: 0, credits: [])
+                    resetCredits: CodexResetCredits(availableCount: 0, credits: []),
+                    plan: .go
                 )
             },
             antigravity: { _ in [] },
@@ -700,6 +706,8 @@ enum AccountScenarios {
         try checkEqual(quota.state(for: targetB).resetCredits?.availableCount, 0, "account B count")
         try checkEqual(quota.state(for: targetB).resetCredits?.credits?.count, 0, "account B empty details")
         try check(quota.state(for: targetA).resetCredits == creditsA, "account B must not touch account A")
+        try checkEqual(quota.state(for: targetA).codexPlan, .plus, "account A retains its plan")
+        try checkEqual(quota.state(for: targetB).codexPlan, .go, "account B has its own plan")
         try checkEqual(
             cache.entry(for: targetB.cacheKey, identity: targetB.fingerprint)?.resetCredits?.credits?.count,
             0,
@@ -716,6 +724,7 @@ enum AccountScenarios {
             creditsA,
             "a restart restores reset credits from the per-account cache"
         )
+        try checkEqual(restored.state(for: restoredA).codexPlan, .plus, "restart restores the account's plan")
 
         quota.refresh(targetID: targetA.id)
         let failed = await waitFor {
@@ -723,6 +732,7 @@ enum AccountScenarios {
             return false
         }
         try check(failed, "account A second refresh should fail")
+        try checkEqual(quota.state(for: targetA).codexPlan, .plus, "failure retains the last observed plan")
         try checkEqual(
             quota.state(for: targetA).resetCredits,
             creditsA,
@@ -741,6 +751,7 @@ enum AccountScenarios {
                 && quota.state(for: targetA).resetCredits?.credits == nil
         }
         try check(countOnly, "a detail-less read keeps the official count but no rows")
+        try checkEqual(quota.state(for: targetA).codexPlan, .pro, "successful refresh replaces the plan")
         try checkEqual(quota.state(for: targetA).windows.first?.remainingPercent, 80, "windows stay complete")
         try checkEqual(
             cache.entry(for: targetA.cacheKey, identity: targetA.fingerprint)?.resetCredits?.availableCount,
@@ -758,6 +769,7 @@ enum AccountScenarios {
                 && quota.state(for: targetA).resetCredits == nil
         }
         try check(cleared, "a successful read without credits must clear them")
+        try check(quota.state(for: targetA).codexPlan == nil, "success without a plan clears the old one")
         try check(
             cache.entry(for: targetA.cacheKey, identity: targetA.fingerprint)?.resetCredits == nil,
             "the cache must clear along with the state"

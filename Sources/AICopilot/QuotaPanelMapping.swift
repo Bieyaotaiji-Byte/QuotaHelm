@@ -14,6 +14,12 @@ enum QuotaPanelMapping {
         now: Date = Date()
     ) -> QuotaPanelSnapshot {
         var groups: [QuotaServiceGroup] = []
+        let subscriptionDates = Dictionary(
+            settings.codexProfiles.compactMap { profile in
+                profile.subscriptionEndsAt.map { (profile.id, $0) }
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         for provider in QuotaProviderKind.allCases {
             let targets = quota.targets.filter { self.provider(for: $0.kind) == provider }
@@ -24,6 +30,7 @@ enum QuotaPanelMapping {
                     target: target,
                     quota: quota,
                     state: quota.state(for: target),
+                    subscriptionEndsAt: target.accountID.flatMap { subscriptionDates[$0] },
                     status: quota.status(for: target, now: now),
                     retryAt: quota.retryNotBefore(for: target, now: now),
                     isRefreshing: quota.isRefreshing,
@@ -68,6 +75,7 @@ enum QuotaPanelMapping {
         target: QuotaTarget,
         quota: QuotaEngine,
         state: QuotaTargetState,
+        subscriptionEndsAt: Date?,
         status: QuotaCardStatus,
         retryAt: Date?,
         isRefreshing: Bool,
@@ -130,6 +138,9 @@ enum QuotaPanelMapping {
             name: displayName(target),
             sourceTitle: target.sourceTitle,
             sourceDetail: target.sourceDetail,
+            plan: provider == .codex ? planSummary(state.codexPlan) : nil,
+            subscriptionEndsAt: provider == .codex ? subscriptionEndsAt : nil,
+            openCodeRecovery: state.openCodeRecovery,
             phase: phase,
             configurationNote: target.configurationNote,
             windows: meters,
@@ -166,6 +177,16 @@ enum QuotaPanelMapping {
     private static func displayName(_ target: QuotaTarget) -> String {
         let name = target.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
         return name.isEmpty ? target.sourceTitle : name
+    }
+
+    /// Copies the official plan name verbatim. The mapping never infers a tier
+    /// from window data, and a missing/blank name stays `nil` for the UI's
+    /// explicit missing state.
+    private static func planSummary(_ plan: CodexPlan?) -> QuotaPlanSummary? {
+        guard let plan else { return nil }
+        let name = plan.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        return QuotaPlanSummary(displayName: name)
     }
 
     private static func meter(

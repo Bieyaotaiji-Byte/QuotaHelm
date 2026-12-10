@@ -482,6 +482,67 @@ final class UsageCoreTests: XCTestCase {
         XCTAssertEqual(retainedAfterFailure.reduce(0) { $0 + $1.requests }, 2)
     }
 
+    func testCCSwitchMirrorsSupplementNativeUsageWithoutCountingAnIdentityTwice() async throws {
+        let tmp = try TemporaryDirectory()
+        let mirror = tmp.url.appendingPathComponent("cc-switch.db")
+        let writer = try openSQLite(mirror)
+        try exec(writer, """
+            CREATE TABLE proxy_request_logs (
+                request_id TEXT PRIMARY KEY, provider_id TEXT, app_type TEXT, model TEXT,
+                input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+                input_token_semantics INTEGER, created_at INTEGER, data_source TEXT, session_id TEXT
+            );
+            INSERT INTO proxy_request_logs VALUES
+                ('opencode_session:session-a:msg_a','_opencode_session','opencode','mirror-a',15,35,2,2,1700000000,'opencode_session','session-a'),
+                ('agy:session-b:1','_agy_session','agy','mirror-b',20,10,3,2,1700000010,'agy_session','session-b'),
+                ('agy:session-b:2','_agy_session','agy','mirror-c',25,11,4,2,1700000020,'agy_session','session-b'),
+                ('opaque-proxy','provider','agy','ambiguous',99,99,0,2,1700000020,'proxy','session-b'),
+                ('dsh-id','provider','dsh','duplicate-dsh',99,99,0,2,1700000020,'dsh_session','session-b');
+            """)
+        sqlite3_close(writer)
+
+        let openCode = try XCTUnwrap(UsageLocation.ccSwitchMirror(of: .openCode, at: mirror))
+        let antigravity = try XCTUnwrap(UsageLocation.ccSwitchMirror(of: .antigravity, at: mirror))
+        let cache = tmp.url.appendingPathComponent("cache")
+        let store = UsageStore(cacheDirectory: cache)
+        try await store.refresh(locations: [openCode, antigravity])
+        let since = Date(timeIntervalSince1970: 1_699_920_000)
+        var summaries = try await store.summaries(since: since)
+        XCTAssertEqual(summaries.reduce(0) { $0 + $1.requests }, 3)
+
+        let native = tmp.url.appendingPathComponent("opencode.db")
+        let conn = try openSQLite(native)
+        try exec(conn, """
+            CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+                                 time_updated INTEGER, data TEXT);
+            INSERT INTO message VALUES('msg_a','session-a',1700000000001,1700000003000,
+                '{"role":"assistant","providerID":"native-provider","modelID":"native-model", "tokens":{"input":12,"output":30,"reasoning":5},"time":{"created":1700000000001,"completed":1700000003000}}');
+            """)
+        sqlite3_close(conn)
+        try await store.refresh(locations: [UsageLocation(source: .openCode, url: native), antigravity, openCode])
+        summaries = try await store.summaries(since: since)
+        let nativeSummary = try XCTUnwrap(summaries.first(where: { $0.source == .openCode }))
+        XCTAssertEqual(nativeSummary.requests, 1)
+        XCTAssertEqual(nativeSummary.model, "native-model")
+        XCTAssertEqual(nativeSummary.reasoningTokens, 5)
+        XCTAssertEqual(summaries.reduce(0) { $0 + $1.requests }, 3)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let day = calendar.startOfDay(for: Date(timeIntervalSince1970: 1_700_000_000))
+        let details = try await store.dailyModelUsage(
+            sources: [.openCode, .antigravity], start: day, end: day.addingTimeInterval(86_400)
+        )
+        let totals = try await store.dailyTotals(
+            sources: [.openCode, .antigravity], start: day, end: day.addingTimeInterval(86_400), calendar: calendar
+        )
+        XCTAssertEqual(details?.reduce(0) { $0 + $1.requests }, 3)
+        XCTAssertEqual(totals?.reduce(0) { $0 + $1.requests }, 3)
+
+        try await store.refresh(locations: [antigravity, openCode])
+        summaries = try await store.summaries(since: since)
+        XCTAssertEqual(summaries.first(where: { $0.source == .openCode })?.model, "mirror-a")
+    }
+
     func testCCSwitchDirectoryDropsRemovedChild() async throws {
         let tmp = try TemporaryDirectory()
         let directory = tmp.url.appendingPathComponent("cc-switch", isDirectory: true)

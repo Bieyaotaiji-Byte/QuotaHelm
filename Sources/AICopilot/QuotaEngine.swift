@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import OSLog
 import QuotaCore
 
 struct QuotaTarget: Identifiable {
@@ -55,6 +56,14 @@ struct QuotaTargetState {
     /// Official Codex reset-credit summary from the last successful read.
     /// `nil` means unknown/not provided; it is display-only and never redeemed.
     var resetCredits: CodexResetCredits? = nil
+    /// The subscription tier from the same successful Codex snapshot.
+    var codexPlan: CodexPlan? = nil
+    var openCodeRecovery: OpenCodeRecovery? = nil
+}
+
+enum OpenCodeRecovery {
+    case unlock
+    case settings
 }
 
 enum QuotaCardStatus {
@@ -295,7 +304,8 @@ final class QuotaEngine: ObservableObject {
                     windows: cached.windows,
                     fetchedAt: cached.fetchedAt,
                     fingerprint: target.fingerprint,
-                    resetCredits: cached.resetCredits
+                    resetCredits: cached.resetCredits,
+                    codexPlan: cached.codexPlan
                 )
             } else {
                 next.removeValue(forKey: target.cacheKey)
@@ -322,6 +332,10 @@ final class QuotaEngine: ObservableObject {
         cancelActiveIfFullyInvalidated(affected)
     }
 
+    /// Enqueues every target that is due. Called by the panel and by the
+    /// authorized background loop. Key access goes through `readOpenCodeKey`,
+    /// which is interaction-disabled and cache-first, so neither path can raise
+    /// a Keychain authorization dialog.
     func panelDidOpen() {
         enqueue(targets, manual: false)
     }
@@ -584,6 +598,7 @@ final class QuotaEngine: ObservableObject {
         var current = state(for: target)
         current.fingerprint = target.fingerprint
         current.phase = .loading
+        current.openCodeRecovery = nil
         current.retryAfter = nil
         current.nextRetryAt = nil
         states[target.cacheKey] = current
@@ -598,6 +613,7 @@ final class QuotaEngine: ObservableObject {
             // A successful read is authoritative: `nil` clears credits that an
             // earlier read reported, so stale opportunities never linger.
             current.resetCredits = snapshot.resetCredits
+            current.codexPlan = snapshot.plan
             current.fetchedAt = now
             current.phase = .idle
             current.failureCount = 0
@@ -609,7 +625,8 @@ final class QuotaEngine: ObservableObject {
                     fetchedAt: now,
                     windows: snapshot.windows,
                     identity: target.fingerprint,
-                    resetCredits: snapshot.resetCredits
+                    resetCredits: snapshot.resetCredits,
+                    codexPlan: snapshot.plan
                 ),
                 for: target.cacheKey
             )
@@ -627,6 +644,11 @@ final class QuotaEngine: ObservableObject {
             guard isJobCurrent(job), !Task.isCancelled else { return }
             current.failureCount += 1
             current.phase = .failed(Self.message(for: error, kind: target.kind))
+            if case .openCodeGo = target.kind {
+                let resolution = Self.openCodeResolution(for: error)
+                current.openCodeRecovery = resolution.recovery
+                Self.openCodeLog.notice("Quota refresh failed: \(resolution.reason, privacy: .public)")
+            }
             let serverRetry = (error as? QuotaFailure).flatMap { failure -> Date? in
                 if case let .rateLimited(date) = failure { return date }
                 return nil
@@ -639,6 +661,24 @@ final class QuotaEngine: ObservableObject {
                 current.nextRetryAt = backoff
             }
             states[target.cacheKey] = current
+        }
+    }
+
+    private static let openCodeLog = Logger(subsystem: "com.aicopilot.menubar", category: "OpenCodeGo")
+
+    /// Only fixed diagnostic categories reach the system log.
+    private static func openCodeResolution(for error: Error) -> (recovery: OpenCodeRecovery?, reason: String) {
+        switch error {
+        case QuotaEngineFailure.openCodeKeychainAccessDenied: return (.unlock, "keychain-authorization")
+        case QuotaEngineFailure.openCodeKeychainUnreadable: return (.unlock, "keychain-unreadable")
+        case QuotaEngineFailure.openCodeKeyMissing: return (.settings, "key-missing")
+        case QuotaEngineFailure.openCodeFileUnreadable: return (.settings, "credential-source")
+        case QuotaFailure.unauthorized: return (.settings, "http-401")
+        case QuotaFailure.unsupported: return (.settings, "http-403")
+        case QuotaFailure.invalidResponse: return (nil, "invalid-response")
+        case QuotaFailure.unavailable: return (nil, "connection-or-server")
+        case QuotaFailure.rateLimited: return (nil, "http-429")
+        default: return (nil, "other")
         }
     }
 
@@ -718,9 +758,9 @@ final class QuotaEngine: ObservableObject {
             case .openCodeFileUnreadable:
                 return "无法从绑定的来源读取 Key；该数据库记录可能已更新或删除。请重新选择具体账号，应用不会改读活动 Key"
             case .openCodeKeychainAccessDenied:
-                return "无法读取钥匙串（访问被拒绝或已取消）；请解锁钥匙串后重新打开面板"
+                return "钥匙串需要一次明确授权。请在设置中该账号旁点按「解锁读取」；后台刷新和设置页不会弹出授权窗口"
             case .openCodeKeychainUnreadable:
-                return "无法读取钥匙串；请检查系统钥匙串状态"
+                return "无法读取钥匙串；请检查系统钥匙串状态，或在该账号旁点按「解锁读取」重试"
             }
         }
         guard let failure = error as? QuotaFailure else {
@@ -1004,8 +1044,8 @@ final class QuotaEngine: ObservableObject {
         case .accessDenied:
             return OpenCodeDescriptor(
                 fingerprint: fingerprint,
-                note: "无法读取钥匙串（访问被拒绝或已取消）",
-                isUnknown: false
+                note: "钥匙串待解锁",
+                isUnknown: true
             )
         case .unreadable:
             return OpenCodeDescriptor(
@@ -1013,7 +1053,7 @@ final class QuotaEngine: ObservableObject {
                 note: isFile
                     ? "绑定的来源不可读；若这是多账号数据库，请重新选择具体记录（不会改读活动 Key）"
                     : "无法读取钥匙串",
-                isUnknown: false
+                isUnknown: !isFile
             )
         }
     }
